@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Neo-Bento Cream card container with Ink border -->
+    <path
+        android:fillColor="#FAF4DF"
+        android:strokeColor="#1B1B1F"
+        android:strokeWidth="2.6"
+        android:pathData="M37,27h34a10,10 0 0,1 10,10v34a10,10 0 0,1 -10,10h-34a10,10 0 0,1 -10,-10v-34a10,10 0 0,1 10,-10z" />
+
+    <!-- Subtle lavender accent bar at bottom of card -->
+    <path
+        android:fillColor="#AFAAF5"
+        android:pathData="M34,74h40a2,2 0 0,1 0,4h-40a2,2 0 0,1 0,-4z" />
+
+    <!-- Bold Teal Deep M monogram -->
+    <path
+        android:fillColor="#1F5E52"
+        android:pathData="M37,68 L37,39 L44.5,39 L54,54 L63.5,39 L71,39 L71,68 L64.5,68 L64.5,49.5 L56,62.5 L52,62.5 L43.5,49.5 L43.5,68 Z" />
+
+    <!-- Playful Yellow + Ink live telemetry badge on top-right -->
+    <path
+        android:fillColor="#F6B531"
+        android:strokeColor="#1B1B1F"
+        android:strokeWidth="2"
+        android:pathData="M73,35m-6.5,0a6.5,6.5 0 1,1 13,0a6.5,6.5 0 1,1 -13,0" />
+    <path
+        android:fillColor="#F4768B"
+        android:pathData="M73,35m-2.5,0a2.5,2.5 0 1,1 5,0a2.5,2.5 0 1,1 -5,0" />
+</vector>

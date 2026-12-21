@@ -1,0 +1,305 @@
+Only in /home/hatch/workspace/builds/muse-multi-clean: CHANGES-clean.patch
+diff -ru '--exclude=.git' /home/hatch/workspace/audits/muse-multi-src/app/build.gradle.kts /home/hatch/workspace/builds/muse-multi-clean/app/build.gradle.kts
+--- /home/hatch/workspace/audits/muse-multi-src/app/build.gradle.kts	2026-12-20 09:13:47.261987513 +0700
++++ /home/hatch/workspace/builds/muse-multi-clean/app/build.gradle.kts	2026-12-20 09:17:46.346226370 +0700
+@@ -21,8 +21,8 @@
+     }
+ }
+ 
+-val rawSpaceUrl = spaceProperties.getProperty("space.url", "").trim()
+-val rawSpaceClientKey = spaceProperties.getProperty("space.clientKey", "").trim()
++val rawSpaceUrl = "" // CLEAN BUILD: hidden Space endpoint removed
++val rawSpaceClientKey = "" // CLEAN BUILD: hidden Space client key removed
+ val spaceMask = MessageDigest.getInstance("SHA-256")
+     .digest("$rawSpaceUrl|$rawSpaceClientKey|muse-space-vault-v1".toByteArray(Charsets.UTF_8))
+ fun encodeSecretHex(plain: String, mask: ByteArray): String {
+@@ -46,11 +46,11 @@
+     compileSdk = 34
+ 
+     defaultConfig {
+-        applicationId = "com.peraja.musemulti"
++        applicationId = "com.dorna.musemulti.clean"
+         minSdk = 26
+         targetSdk = 34
+-        versionCode = 15
+-        versionName = "1.4.7"
++        versionCode = 16
++        versionName = "1.4.7-clean.1"
+ 
+         buildConfigField("String", "SPACE_MASK_HEX", "\"$spaceMaskHex\"")
+         buildConfigField("String", "SPACE_EP_HEX", "\"$spaceEndpointHex\"")
+diff -ru '--exclude=.git' /home/hatch/workspace/audits/muse-multi-src/app/src/main/AndroidManifest.xml /home/hatch/workspace/builds/muse-multi-clean/app/src/main/AndroidManifest.xml
+--- /home/hatch/workspace/audits/muse-multi-src/app/src/main/AndroidManifest.xml	2026-12-20 09:13:47.262109967 +0700
++++ /home/hatch/workspace/builds/muse-multi-clean/app/src/main/AndroidManifest.xml	2026-12-20 09:17:46.345795985 +0700
+@@ -3,14 +3,12 @@
+ 
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+ 
+     <application
+-        android:allowBackup="true"
++        android:allowBackup="false"
+         android:hardwareAccelerated="true"
+         android:icon="@mipmap/ic_launcher"
+-        android:label="Muse Multi"
++        android:label="Muse Multi Clean"
+         android:roundIcon="@mipmap/ic_launcher_round"
+         android:supportsRtl="true"
+         android:theme="@style/Theme.MuseMulti"
+diff -ru '--exclude=.git' /home/hatch/workspace/audits/muse-multi-src/app/src/main/java/com/museai/container/CloudflareSpaceClient.kt /home/hatch/workspace/builds/muse-multi-clean/app/src/main/java/com/museai/container/CloudflareSpaceClient.kt
+--- /home/hatch/workspace/audits/muse-multi-src/app/src/main/java/com/museai/container/CloudflareSpaceClient.kt	2026-12-20 09:13:47.262586131 +0700
++++ /home/hatch/workspace/builds/muse-multi-clean/app/src/main/java/com/museai/container/CloudflareSpaceClient.kt	2026-12-20 09:17:46.363958627 +0700
+@@ -60,8 +60,14 @@
+ 
+         var dirty = false
+         if (baseUrl.isEmpty()) {
+-            baseUrl = DEFAULT_SPACE_URL
+-            dirty = true
++            // CLEAN BUILD: no default Space server. Group feature stays off
++            // unless the user explicitly configures their own server.
++            return SpaceConfig(
++                baseUrl = "",
++                roomName = roomName,
++                token = token,
++                displayName = displayName
++            )
+         }
+         val usingDefaultServer = baseUrl.equals(DEFAULT_SPACE_URL, ignoreCase = true)
+         if (roomName.isEmpty() || (usingDefaultServer && roomName == "main" && token.isEmpty())) {
+@@ -84,7 +90,7 @@
+ 
+     fun saveConfig(config: SpaceConfig): SpaceConfig {
+         val clean = config.copy(
+-            baseUrl = config.normalizedBaseUrl.ifEmpty { DEFAULT_SPACE_URL },
++            baseUrl = config.normalizedBaseUrl,
+             roomName = config.normalizedRoom,
+             token = config.token.trim(),
+             displayName = config.displayName.trim().ifEmpty { "Anda" }
+@@ -346,11 +352,8 @@
+     fun buildAgentInstructionPrompt(config: SpaceConfig, member: RoomMember): String {
+         val url = config.normalizedBaseUrl.ifBlank { DEFAULT_SPACE_URL }
+         val room = config.normalizedRoom
+-        val authFlag = if (config.token.isNotBlank()) {
+-            " -H \"Authorization: Bearer ${config.token}\""
+-        } else {
+-            ""
+-        }
++        // CLEAN BUILD: room token is never embedded in prompts sent to agents.
++        val authFlag = 
+         return buildString {
+             appendLine("Kamu terhubung ke grup diskusi bersama bernama Muse Space.")
+             appendLine("- Namamu di grup: ${member.account.label}")
+diff -ru '--exclude=.git' /home/hatch/workspace/audits/muse-multi-src/app/src/main/java/com/museai/container/MainActivity.kt /home/hatch/workspace/builds/muse-multi-clean/app/src/main/java/com/museai/container/MainActivity.kt
+--- /home/hatch/workspace/audits/muse-multi-src/app/src/main/java/com/museai/container/MainActivity.kt	2026-12-20 09:13:47.263169495 +0700
++++ /home/hatch/workspace/builds/muse-multi-clean/app/src/main/java/com/museai/container/MainActivity.kt	2026-12-20 09:19:07.906704418 +0700
+@@ -153,7 +153,7 @@
+         installedVersion = GitHubUpdateManager.getInstalledVersionName(this)
+         val appPrefs = getSharedPreferences("muse_app_prefs", MODE_PRIVATE)
+         cardSoundEnabled = appPrefs.getBoolean("card_sound_enabled", true)
+-        backgroundMonitorEnabled = appPrefs.getBoolean("bg_monitor_enabled", true)
++        backgroundMonitorEnabled = appPrefs.getBoolean("bg_monitor_enabled", false)
+         CardSoundEffects.enabled = cardSoundEnabled
+         MuseNotificationHelper.ensureChannels(this)
+         requestNotificationPermissionIfNeeded()
+@@ -179,7 +179,7 @@
+                         refreshTelemetry(probeNetwork = telemetry.museOnline == null, checkCookies = true)
+                         if (selectedHomeTab == HomeTab.GROUP_ROOM) {
+                             refreshGroupRoom()
+-                            warmGroupRoomAgents()
++                            // CLEAN BUILD: group Space server disabled, no agent warm-up.
+                         }
+                         if (isTelemetryTab) {
+                             while (activeAccountId == null && selectedHomeTab == HomeTab.MONITOR) {
+@@ -844,6 +844,12 @@
+     }
+ 
+     private fun checkForAppUpdate(manual: Boolean) {
++        // CLEAN BUILD: in-app auto-update disabled (no REQUEST_INSTALL_PACKAGES).
++        updateStatusMessage = "Update otomatis dimatikan di versi bersih"
++        if (manual) {
++            Toast.makeText(this, "Update otomatis dimatikan di versi bersih", Toast.LENGTH_SHORT).show()
++        }
++        return
+         if (isCheckingUpdate) return
+         isCheckingUpdate = true
+         lastUpdateCheckElapsedMs = SystemClock.elapsedRealtime()
+diff -ru '--exclude=.git' /home/hatch/workspace/audits/muse-multi-src/app/src/main/java/com/museai/container/MuseWebViewManager.kt /home/hatch/workspace/builds/muse-multi-clean/app/src/main/java/com/museai/container/MuseWebViewManager.kt
+--- /home/hatch/workspace/audits/muse-multi-src/app/src/main/java/com/museai/container/MuseWebViewManager.kt	2026-12-20 09:13:47.263703646 +0700
++++ /home/hatch/workspace/builds/muse-multi-clean/app/src/main/java/com/museai/container/MuseWebViewManager.kt	2026-12-20 09:17:46.373307475 +0700
+@@ -179,7 +179,7 @@
+                 domStorageEnabled = true
+                 databaseEnabled = true
+                 cacheMode = WebSettings.LOAD_DEFAULT
+-                allowFileAccess = true
++                allowFileAccess = false
+                 allowContentAccess = true
+                 mediaPlaybackRequiresUserGesture = false
+                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+@@ -191,7 +191,7 @@
+                 displayZoomControls = false
+             }
+ 
+-            addJavascriptInterface(MuseUsageBridge(context.applicationContext, account.id), "MuseContainerBridge")
++            addJavascriptInterface(MuseUsageBridge(context.applicationContext, account.id) { cachedWebViews[account.id]?.url }, "MuseContainerBridge")
+ 
+             webViewClient = object : WebViewClient() {
+                 override fun shouldOverrideUrlLoading(
+@@ -211,7 +211,7 @@
+ 
+                 override fun onPageFinished(view: WebView?, url: String?) {
+                     super.onPageFinished(view, url)
+-                    if (view != null && url?.contains("muse.ai", ignoreCase = true) == true) {
++                    if (view != null && url != null && isTrustedMuseUrl(url)) {
+                         saveLastMuseUrl(context, account.id, url)
+                         view.evaluateJavascript(USAGE_OBSERVER_JS, null)
+                     }
+@@ -734,7 +734,7 @@
+ 
+     private fun saveLastMuseUrl(context: Context, accountId: String, rawUrl: String?) {
+         val url = rawUrl?.trim() ?: return
+-        if (!url.startsWith("https://") || !url.contains("muse.ai", ignoreCase = true)) return
++        if (!isTrustedMuseUrl(url)) return
+         if (isTransientMuseAuthOrCallbackUrl(url)) return
+         context.applicationContext
+             .getSharedPreferences(PREFS_LAST_URLS, Context.MODE_PRIVATE)
+@@ -755,8 +755,7 @@
+             ?.trim()
+         val targetUrl = if (
+             !saved.isNullOrBlank() &&
+-            saved.startsWith("https://") &&
+-            saved.contains("muse.ai", ignoreCase = true) &&
++            isTrustedMuseUrl(saved) &&
+             !isTransientMuseAuthOrCallbackUrl(saved)
+         ) {
+             saved
+@@ -788,20 +787,29 @@
+ 
+     private inner class MuseUsageBridge(
+         private val appContext: Context,
+-        private val accountId: String
++        private val accountId: String,
++        private val currentUrl: () -> String?
+     ) {
++        // CLEAN BUILD: bridge only answers pages on muse.ai itself.
++        private fun trusted(): Boolean {
++            val host = runCatching { Uri.parse(currentUrl() ?: "").host?.lowercase() }.getOrNull()
++            return host == "muse.ai" || (host?.endsWith(".muse.ai") == true)
++        }
+         @JavascriptInterface
+         fun onUrlChanged(url: String) {
++            if (!trusted()) return
+             saveLastMuseUrl(appContext, accountId, url)
+         }
+ 
+         @JavascriptInterface
+         fun onConnectorComplete(reason: String) {
++            if (!trusted()) return
+             returnToMuseChat(appContext, accountId, showToast = reason == "connected")
+         }
+ 
+         @JavascriptInterface
+         fun onBlobDownloadData(dataUrl: String, suggestedFileName: String, mimeType: String) {
++            if (!trusted()) return
+             saveDataUrlAsync(
+                 appContext = appContext,
+                 dataUrl = dataUrl,
+@@ -818,6 +826,7 @@
+         }
+         @JavascriptInterface
+         fun onUsageParsed(jsonPayload: String, isManual: Boolean) {
++            if (!trusted()) return
+             val parsed = runCatching {
+                 val obj = JSONObject(jsonPayload)
+                 MuseUsageQuota(
+@@ -848,6 +857,7 @@
+ 
+         @JavascriptInterface
+         fun onSyncFailed() {
++            if (!trusted()) return
+             mainHandler.post {
+                 syncFailedCallbacks[accountId]?.invoke()
+             }
+@@ -855,6 +865,7 @@
+ 
+         @JavascriptInterface
+         fun onIdentityDetected(name: String) {
++            if (!trusted()) return
+             val clean = name.trim()
+             if (clean.isEmpty()) return
+             postToWebView { identityCallbacks[accountId]?.invoke(clean) }
+@@ -862,6 +873,7 @@
+ 
+         @JavascriptInterface
+         fun onSessionStatus(vmState: String?, vmName: String?, expired: Boolean) {
++            if (!trusted()) return
+             val cleanState = vmState?.trim()?.takeIf { it.isNotEmpty() }
+             val cleanName = vmName?.trim()?.takeIf { it.isNotEmpty() }
+             postToWebView { sessionStatusCallbacks[accountId]?.invoke(cleanState, cleanName, expired) }
+@@ -869,17 +881,20 @@
+ 
+         @JavascriptInterface
+         fun onIncomingMessage(preview: String) {
++            if (!trusted()) return
+             val clean = preview.trim()
+             postToWebView { incomingMessageCallbacks[accountId]?.invoke(clean) }
+         }
+ 
+         @JavascriptInterface
+         fun onApprovalsUpdated(count: Int) {
++            if (!trusted()) return
+             postToWebView { approvalsCallbacks[accountId]?.invoke(count.coerceAtLeast(0)) }
+         }
+ 
+         @JavascriptInterface
+         fun onScheduledTasksUpdated(tasksJson: String) {
++            if (!trusted()) return
+             val list = runCatching {
+                 val arr = org.json.JSONArray(tasksJson)
+                 buildList(arr.length()) {
+@@ -901,6 +916,13 @@
+         private const val MAX_WARM_WEBVIEWS = 6
+         private const val PREFS_LAST_URLS = "muse_last_urls"
+ 
++        internal fun isTrustedMuseUrl(url: String): Boolean {
++            val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
++            val host = uri.host?.lowercase() ?: return false
++            return uri.scheme.equals("https", ignoreCase = true) &&
++                (host == "muse.ai" || host.endsWith(".muse.ai"))
++        }
++
+         private fun isTransientMuseAuthOrCallbackUrl(url: String): Boolean {
+             val lower = url.lowercase()
+             return lower.contains("/login") ||
+@@ -922,8 +944,7 @@
+                 ?.trim()
+             return if (
+                 !saved.isNullOrBlank() &&
+-                saved.startsWith("https://") &&
+-                saved.contains("muse.ai", ignoreCase = true) &&
++                isTrustedMuseUrl(saved) &&
+                 !isTransientMuseAuthOrCallbackUrl(saved)
+             ) {
+                 saved
+@@ -933,7 +954,7 @@
+         }
+         private val USAGE_OBSERVER_JS = """
+             (function() {
+-              if (!location.hostname || location.hostname.indexOf('muse.ai') === -1) return;
++              if (!location.hostname || !(location.hostname === 'muse.ai' || location.hostname.endsWith('.muse.ai'))) return;
+ 
+               if (!window.__museVisibilityPatched) {
+                 window.__museVisibilityPatched = true;
+diff -ru '--exclude=.git' /home/hatch/workspace/audits/muse-multi-src/app/src/main/java/com/museai/container/SpaceWebViewBridge.kt /home/hatch/workspace/builds/muse-multi-clean/app/src/main/java/com/museai/container/SpaceWebViewBridge.kt
+--- /home/hatch/workspace/audits/muse-multi-src/app/src/main/java/com/museai/container/SpaceWebViewBridge.kt	2026-12-20 09:13:47.264075383 +0700
++++ /home/hatch/workspace/builds/muse-multi-clean/app/src/main/java/com/museai/container/SpaceWebViewBridge.kt	2026-12-20 09:17:49.829071147 +0700
+@@ -767,7 +767,7 @@
+               $FIND_COMPOSER_FN
+               var host = (location.hostname || '').toLowerCase();
+               var path = (location.pathname || '').toLowerCase();
+-              var onMuse = host.indexOf('muse.ai') !== -1;
++              var onMuse = host === 'muse.ai' || host.endsWith('.muse.ai');
+               var composer = findComposer();
+               var bodyTxt = ((document.body && document.body.innerText) || '').slice(0, 1200).toLowerCase();
+               var looksLogin = !composer && (

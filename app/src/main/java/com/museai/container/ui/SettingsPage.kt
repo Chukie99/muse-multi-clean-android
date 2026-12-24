@@ -34,6 +34,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -63,9 +65,30 @@ fun SettingsPage(
     onToggleCardSound: (Boolean) -> Unit,
     onToggleBackgroundMonitor: (Boolean) -> Unit,
     onCloseAllWarmTabs: () -> Unit,
+    onExportBackup: (String, android.net.Uri, (String) -> Unit) -> Unit = { _, _, cb -> cb("Backup belum siap") },
+    onImportBackup: (String, android.net.Uri, (String) -> Unit) -> Unit = { _, _, cb -> cb("Restore belum siap") },
+    onUndoRestore: ((String) -> Unit) -> Unit = { cb -> cb("Tidak ada restore yang bisa dibatalkan") },
+    hasUndoRestore: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    var backupPassword by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf("") }
+    var pendingBackupAction by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
+    var backupStatus by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
+    val createBackupLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri == null) backupStatus = "Buat backup dibatalkan"
+        else onExportBackup(backupPassword, uri) { backupStatus = it }
+        pendingBackupAction = null
+    }
+    val openBackupLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) backupStatus = "Restore dibatalkan"
+        else onImportBackup(backupPassword, uri) { backupStatus = it }
+        pendingBackupAction = null
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -131,7 +154,7 @@ fun SettingsPage(
                                 )
                                 Text(
                                     text = updateStatusMessage
-                                        ?: "Terhubung ke GitHub peraja/muse-multi",
+                                        ?: "Update dari rilis Muse Multi Clean kita sendiri",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (availableUpdate != null) MuseColors.AccentText else MuseColors.TextSecondary,
                                     maxLines = 2,
@@ -182,7 +205,7 @@ fun SettingsPage(
                             Surface(
                                 onClick = {
                                     val url = availableUpdate?.releasePageUrl
-                                        ?: "https://github.com/peraja/muse-multi/releases"
+                                        ?: com.museai.container.GitHubUpdateManager.releasesUrl(context)
                                     runCatching {
                                         context.startActivity(
                                             Intent(Intent.ACTION_VIEW, Uri.parse(url))
@@ -222,6 +245,26 @@ fun SettingsPage(
             }
         }
 
+        item(key="update_repo_card") { Box(Modifier.padding(horizontal=18.dp)) { EditorialCard(shape=RoundedCornerShape(24.dp), containerColor=MuseColors.SurfaceWhite, borderColor=MuseColors.BorderSubtle) { Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement=Arrangement.spacedBy(10.dp)) { Text("Sumber update kita", style=MaterialTheme.typography.titleSmall.copy(fontWeight=FontWeight.Bold), color=MuseColors.TextPrimary)
+
+            var updateRepo by androidx.compose.runtime.remember {
+                androidx.compose.runtime.mutableStateOf(com.museai.container.GitHubUpdateManager.updateRepo(context))
+            }
+            androidx.compose.material3.OutlinedTextField(
+                value = updateRepo,
+                onValueChange = { updateRepo = it },
+                label = { Text("Repo rilis kita (owner/repo)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Surface(onClick = {
+                com.museai.container.GitHubUpdateManager.setUpdateRepo(context, updateRepo)
+                android.widget.Toast.makeText(context, "Sumber update disimpan: ${updateRepo.ifBlank { "belum diatur" }}", android.widget.Toast.LENGTH_SHORT).show()
+            }, shape = CircleShape, color = MuseColors.SurfaceSoft, border = BorderStroke(1.dp, MuseColors.BorderSubtle)) {
+                Text("Simpan sumber update", style = MaterialTheme.typography.labelLarge, color = MuseColors.TextPrimary,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+            }
+ } } } }
         // Card 2: Preferensi Aplikasi
         item(key = "prefs_card", contentType = "prefs_card") {
             Box(modifier = Modifier.padding(horizontal = 18.dp)) {
@@ -262,6 +305,54 @@ fun SettingsPage(
                             checked = backgroundMonitorEnabled,
                             onCheckedChange = onToggleBackgroundMonitor
                         )
+                    }
+                }
+            }
+        }
+
+
+        // Card: Backup & Restore terenkripsi
+        item(key = "backup_card", contentType = "backup_card") {
+            Box(modifier = Modifier.padding(horizontal = 18.dp)) {
+                EditorialCard(shape = RoundedCornerShape(24.dp), containerColor = MuseColors.SurfaceWhite, borderColor = MuseColors.BorderSubtle) {
+                    Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Backup & Restore", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = MuseColors.TextPrimary)
+                        Text("Isi backup: slot akun, nama, foto, email slot, proxy, config VPN, URL Muse Space. Password Muse dan cookie TIDAK ikut, sesudah restore tiap akun login ulang sekali. File terkunci password kamu (AES-GCM).",
+                            style = MaterialTheme.typography.bodySmall, color = MuseColors.TextSecondary)
+                        androidx.compose.material3.OutlinedTextField(
+                            value = backupPassword,
+                            onValueChange = { backupPassword = it },
+                            label = { Text("Password backup (min. 6 karakter)") },
+                            singleLine = true,
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Surface(onClick = {
+                                if (backupPassword.length < 6) backupStatus = "Password backup minimal 6 karakter"
+                                else createBackupLauncher.launch("muse-multi-backup.mmbak")
+                            }, shape = CircleShape, color = MuseColors.Accent, modifier = Modifier.weight(1f)) {
+                                Text("Buat backup", style = MaterialTheme.typography.labelLarge, color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp))
+                            }
+                            Surface(onClick = {
+                                if (backupPassword.isEmpty()) backupStatus = "Isi password backup dulu"
+                                else openBackupLauncher.launch(arrayOf("*/*"))
+                            }, shape = CircleShape, color = MuseColors.TextPrimary, modifier = Modifier.weight(1f)) {
+                                Text("Pulihkan dari backup", style = MaterialTheme.typography.labelLarge, color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp))
+                            }
+                        }
+                        if (hasUndoRestore) {
+                            Surface(onClick = { onUndoRestore { backupStatus = it } }, shape = CircleShape,
+                                color = MuseColors.SurfaceSoft, border = BorderStroke(1.dp, MuseColors.BorderSubtle)) {
+                                Text("Batalkan restore terakhir", style = MaterialTheme.typography.labelLarge, color = MuseColors.TextPrimary,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                            }
+                        }
+                        backupStatus?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MuseColors.AccentText)
+                        }
                     }
                 }
             }

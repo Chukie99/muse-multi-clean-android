@@ -24,7 +24,8 @@ data class AppUpdateInfo(
     val releaseNotes: String,
     val apkUrl: String,
     val apkSizeBytes: Long,
-    val releasePageUrl: String
+    val releasePageUrl: String,
+    val apkSha256: String = ""
 )
 
 sealed interface UpdateCheckResult {
@@ -34,9 +35,19 @@ sealed interface UpdateCheckResult {
 }
 
 object GitHubUpdateManager {
-    private const val REPO_OWNER = "peraja"
-    private const val REPO_NAME = "muse-multi"
-    private const val LATEST_RELEASE_API = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
+    // Sumber update = rilis Muse Multi Clean kita sendiri (bukan upstream).
+    // Repo diatur user di Pengaturan format owner/repo, disimpan di prefs update_repo.
+    fun updateRepo(context: Context): String =
+        context.getSharedPreferences("muse_app_prefs", Context.MODE_PRIVATE)
+            .getString("update_repo", "")?.trim().orEmpty()
+    fun setUpdateRepo(context: Context, repo: String) {
+        context.getSharedPreferences("muse_app_prefs", Context.MODE_PRIVATE)
+            .edit().putString("update_repo", repo.trim()).apply()
+    }
+    fun releasesUrl(context: Context): String {
+        val repo = updateRepo(context)
+        return if (repo.isBlank()) "https://github.com" else "https://github.com/$repo/releases"
+    }
 
     fun getInstalledVersionName(context: Context): String {
         return runCatching {
@@ -53,9 +64,16 @@ object GitHubUpdateManager {
         }.getOrDefault("1.0.0")
     }
 
-    suspend fun checkForUpdate(currentVersion: String): UpdateCheckResult = withContext(Dispatchers.IO) {
+    suspend fun checkForUpdate(context: Context, currentVersion: String): UpdateCheckResult = withContext(Dispatchers.IO) {
+        val repo = updateRepo(context)
+        if (!repo.matches(Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"))) {
+            return@withContext UpdateCheckResult.Error(
+                "Sumber update belum diatur. Isi repo rilis Muse Multi Clean kita di Pengaturan (format owner/repo)."
+            )
+        }
+        val latestReleaseApi = "https://api.github.com/repos/$repo/releases/latest"
         runCatching {
-            val conn = (URL(LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
+            val conn = (URL(latestReleaseApi).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8000
                 readTimeout = 8000
@@ -88,6 +106,7 @@ object GitHubUpdateManager {
                 val assets = json.optJSONArray("assets")
                 var apkUrl = ""
                 var apkSize = 0L
+                var apkSha256 = ""
                 if (assets != null) {
                     for (i in 0 until assets.length()) {
                         val item = assets.optJSONObject(i) ?: continue
@@ -95,6 +114,8 @@ object GitHubUpdateManager {
                         if (name.endsWith(".apk", ignoreCase = true)) {
                             apkUrl = item.optString("browser_download_url", "")
                             apkSize = item.optLong("size", 0L)
+                            // GitHub API: digest "sha256:<hex>" pada asset rilis
+                            apkSha256 = item.optString("digest", "").removePrefix("sha256:").trim().lowercase()
                             break
                         }
                     }
@@ -104,9 +125,9 @@ object GitHubUpdateManager {
                     return@withContext UpdateCheckResult.Error("Rilis $tag belum memiliki file APK")
                 }
 
-                val title = json.optString("name", "").trim().ifEmpty { "Muse Multi $tag" }
+                val title = json.optString("name", "").trim().ifEmpty { "Muse Multi Clean $tag" }
                 val notes = json.optString("body", "").trim()
-                val htmlUrl = json.optString("html_url", "https://github.com/$REPO_OWNER/$REPO_NAME/releases/latest")
+                val htmlUrl = json.optString("html_url", "https://github.com/$repo/releases/latest")
 
                 UpdateCheckResult.Available(
                     AppUpdateInfo(
@@ -116,7 +137,8 @@ object GitHubUpdateManager {
                         releaseNotes = notes,
                         apkUrl = apkUrl,
                         apkSizeBytes = apkSize,
-                        releasePageUrl = htmlUrl
+                        releasePageUrl = htmlUrl,
+                        apkSha256 = apkSha256
                     )
                 )
             } finally {
@@ -187,6 +209,18 @@ object GitHubUpdateManager {
                     }
                 }
                 withContext(Dispatchers.Main) { onProgress(100) }
+                if (info.apkSha256.isNotBlank()) {
+                    val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    outFile.inputStream().use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) { val r = input.read(buf); if (r == -1) break; digest.update(buf, 0, r) }
+                    }
+                    val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (actual != info.apkSha256) {
+                        outFile.delete()
+                        error("SHA-256 APK tidak cocok dengan rilis resmi, pemasangan ditolak")
+                    }
+                }
                 outFile
             } finally {
                 conn.disconnect()
@@ -232,6 +266,13 @@ object GitHubUpdateManager {
     }
 
     internal fun isNewerVersion(latest: String, current: String): Boolean {
+        val cleanLatest = Regex("""clean\.(\d+)""").find(latest)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val cleanCurrent = Regex("""clean\.(\d+)""").find(current)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (cleanLatest != null && cleanCurrent != null) return cleanLatest > cleanCurrent
+        val plainLatest = Regex("""^v?(\d+)$""").find(latest.trim())?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (plainLatest != null && cleanCurrent != null) return plainLatest + 1 > cleanCurrent // v41 = clean.42
+        // tag rilis kita bisa "v41"/"clean.42": angka tunggal > clean sekarang juga dianggap baru bila >42? tidak, hanya clean.N yang pasti.
+
         val latestParts = extractNumericVersion(latest).split(".").map { it.toIntOrNull() ?: 0 }
         val currentParts = extractNumericVersion(current).split(".").map { it.toIntOrNull() ?: 0 }
         val maxLen = maxOf(latestParts.size, currentParts.size)

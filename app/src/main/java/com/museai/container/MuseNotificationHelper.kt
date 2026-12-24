@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
@@ -16,6 +17,7 @@ object MuseNotificationHelper {
     const val EXTRA_ACCOUNT_ID = "extra_account_id"
     private const val CHANNEL_MESSAGES = "muse_incoming_messages"
     private const val CHANNEL_APPROVALS = "muse_approvals"
+    private const val CHANNEL_DOWNLOADS = "muse_downloads"
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -37,8 +39,17 @@ object MuseNotificationHelper {
             description = "Notifikasi permintaan persetujuan (Approvals) yang menunggu tindakan"
         }
 
+        val downloadChannel = NotificationChannel(
+            CHANNEL_DOWNLOADS,
+            "Unduhan Muse",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Notifikasi file hasil generate yang tersimpan di folder Download"
+        }
+
         manager.createNotificationChannel(msgChannel)
         manager.createNotificationChannel(approvalChannel)
+        manager.createNotificationChannel(downloadChannel)
     }
 
     fun showIncomingMessage(
@@ -96,6 +107,45 @@ object MuseNotificationHelper {
             NotificationManagerCompat.from(context)
                 .notify(("appr_$accountId").hashCode(), notification)
         }
+    }
+
+    /** Notifikasi unduhan tersimpan dengan tombol Buka ke file-nya. */
+    fun showDownloadSaved(context: Context, fileName: String, fileUri: Uri?, mimeType: String): Boolean {
+        if (!canPostNotifications(context)) return false
+        ensureChannels(context)
+        val openIntent = if (fileUri != null) {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(fileUri, mimeType.ifBlank { "*/*" })
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            ("dl_" + fileName).hashCode(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val text = "Tersimpan di Download: $fileName"
+        val notification = NotificationCompat.Builder(context, CHANNEL_DOWNLOADS)
+            .setSmallIcon(R.drawable.ic_notif_muse)
+            .setContentTitle("Unduhan tersimpan")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .addAction(0, "Buka", pendingIntent)
+            .build()
+        return runCatching {
+            NotificationManagerCompat.from(context)
+                .notify(("dl_" + fileName).hashCode(), notification)
+            true
+        }.getOrDefault(false)
     }
 
     private fun buildAccountPendingIntent(

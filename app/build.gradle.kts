@@ -49,8 +49,8 @@ android {
         applicationId = "com.dorna.musemulti.clean"
         minSdk = 26
         targetSdk = 34
-        versionCode = 39
-        versionName = "1.4.7-clean.24"
+        versionCode = 58
+        versionName = "1.4.7-clean.43"
     }
 
     signingConfigs {

@@ -1,0 +1,8 @@
+SKILL: ANTI-SLOP
+Slop = hasil AI yang generik, mulus tapi kosong.
+1. Buang kalimat pembuka basa-basi, langsung ke inti.
+2. Ganti kata abstrak dengan contoh konkret dan angka bila ada.
+3. Variasikan panjang kalimat, jangan semua sama rata.
+4. Jangan pakai gradasi ungu-pink, emoji sebagai ikon, atau kartu melayang tanpa fungsi.
+5. Setiap klaim harus bisa ditunjuk buktinya. Kalau tidak tahu, bilang tidak tahu.
+6. Baca ulang keras-keras: kalau terdengar seperti brosur, tulis ulang.

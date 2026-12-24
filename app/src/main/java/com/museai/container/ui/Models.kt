@@ -18,6 +18,7 @@ enum class HomeTab(val label: String) {
     ACCOUNTS("Akun"),
     MONITOR("Monitor"),
     GROUP_ROOM("Grup"),
+    SKILL("Skill"),
     SETTINGS("Pengaturan")
 }
 
@@ -96,7 +97,13 @@ data class MuseAccount(
     val proxyHost: String = "",
     val proxyPort: Int = 0,
     val proxyUsername: String = "",
-    val proxyPassword: String = ""
+    val proxyPassword: String = "",
+    // -1 = ikut urutan akun; >=0 = pilihan user dari 50 avatar pixel
+    val pixelAvatarIndex: Int = -1,
+    // Peran di Grup Tim lokal (sutradara, penulis naskah, editor, bebas custom)
+    val teamRole: String = "",
+    // transient: Muse akun ini sedang bekerja/generate (dari observer), tidak disimpan
+    val isWorking: Boolean = false
 ) {
     val accentColor: Color
         get() = AccentPreset.fromId(accentId).color

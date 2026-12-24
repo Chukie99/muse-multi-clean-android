@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -43,6 +44,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -150,6 +152,7 @@ fun AccountSwitcherScreen(
     onWgStart: (String) -> Unit = {},
     onWgStop: () -> Unit = {},
     onPickAvatarPhoto: (MuseAccount) -> Unit,
+    onPickPixelAvatar: (MuseAccount, Int) -> Unit = { _, _ -> },
     onUpdateAvatarStyle: (MuseAccount, String, String, Boolean) -> Unit,
     onResetSession: (MuseAccount) -> Unit,
     onDeleteAccount: (MuseAccount) -> Unit,
@@ -173,6 +176,11 @@ fun AccountSwitcherScreen(
     onStartUpdateDownload: () -> Unit = {},
     onToggleCardSound: (Boolean) -> Unit = {},
     onToggleBackgroundMonitor: (Boolean) -> Unit = {},
+    onSkipUpdateVersion: () -> Unit = {},
+    onExportBackup: (String, android.net.Uri, (String) -> Unit) -> Unit = { _, _, cb -> cb("Backup belum siap") },
+    onImportBackup: (String, android.net.Uri, (String) -> Unit) -> Unit = { _, _, cb -> cb("Restore belum siap") },
+    onUndoRestore: ((String) -> Unit) -> Unit = { cb -> cb("Tidak ada restore yang bisa dibatalkan") },
+    hasUndoRestore: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     var inspectingAccountId by remember { mutableStateOf<String?>(null) }
@@ -233,6 +241,8 @@ fun AccountSwitcherScreen(
 
                     HomeTab.GROUP_ROOM -> groupRoomContent()
 
+                    HomeTab.SKILL -> SkillPage()
+
                     HomeTab.SETTINGS -> SettingsPage(
                         installedVersion = installedVersion,
                         availableUpdate = availableUpdate,
@@ -246,7 +256,11 @@ fun AccountSwitcherScreen(
                         onOpenUpdateDialog = onOpenUpdateDialog,
                         onToggleCardSound = onToggleCardSound,
                         onToggleBackgroundMonitor = onToggleBackgroundMonitor,
-                        onCloseAllWarmTabs = onCloseAllWarmTabs
+                        onCloseAllWarmTabs = onCloseAllWarmTabs,
+                        onExportBackup = onExportBackup,
+                        onImportBackup = onImportBackup,
+                        onUndoRestore = onUndoRestore,
+                        hasUndoRestore = hasUndoRestore
                     )
                 }
             }
@@ -301,6 +315,7 @@ fun AccountSwitcherScreen(
             account = target,
             onDismiss = { avatarEditingAccountId = null },
             onPickFromGallery = { onPickAvatarPhoto(target) },
+            onPickPixelAvatar = { idx -> onPickPixelAvatar(target, idx); avatarEditingAccountId = null },
             onSaveStyle = { accentId, iconId, clearPhoto ->
                 onUpdateAvatarStyle(target, accentId, iconId, clearPhoto)
                 avatarEditingAccountId = null
@@ -393,7 +408,8 @@ fun AccountSwitcherScreen(
             downloadError = downloadError,
             hasDownloadedApk = hasDownloadedApk,
             onDismiss = onDismissUpdateDialog,
-            onDownloadOrInstall = onStartUpdateDownload
+            onDownloadOrInstall = onStartUpdateDownload,
+            onSkipVersion = onSkipUpdateVersion
         )
     }
 }
@@ -458,8 +474,13 @@ private fun AccountsPage(
         }
     }
 
+    val enterAnim = remember { Animatable(0f) }
+    LaunchedEffect(Unit) { enterAnim.animateTo(1f, tween(durationMillis = 260)) }
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().graphicsLayer {
+            translationX = (1f - enterAnim.value) * -48f
+            alpha = enterAnim.value
+        },
         contentPadding = PaddingValues(bottom = 120.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -654,11 +675,28 @@ private fun AccountsPage(
             val ctx = androidx.compose.ui.platform.LocalContext.current
             var tick by remember { mutableIntStateOf(0) }
             LaunchedEffect(Unit) { while (true) { delay(3000); tick++ } }
-            val wgUp = com.museai.container.WgManager.isUp
-            val (bannerText, bannerColor) = if (wgUp) {
-                "VPN CEPAT NYALA - aman masuk akun" to Color(0xFF1B7A43)
+            // tick WAJIB dibaca di sini: tanpa dibaca, Compose tidak
+            // recompose banner saat tick berubah, banner region basi
+            // (terbukti test live JP->DE: halaman pindah, banner tetap JP).
+            val tickNow = tick
+            val wgUp = com.museai.container.WgManager.isUp && tickNow >= 0
+            val region = com.museai.container.RegionStore.current(ctx)
+            val regionLine = if (region != null) {
+                "Region halaman: ${region.label}"
             } else {
-                "VPN MATI - tap VPN Cepat, login Proton dulu" to MuseColors.TextSecondary
+                "Region halaman: belum dicek - nyalakan VPN, negara IP dicek otomatis"
+            }
+            val frozen = com.museai.container.MuseWebViewManager.frozen
+            val frozenReason = com.museai.container.MuseWebViewManager.frozenReason
+            val (bannerText, bannerColor) = when {
+                frozen && wgUp ->
+                    "AKUN DIBEKUKAN - VPN nyala, cek region dulu sebelum cair\n$regionLine" to Color(0xFFB45309)
+                frozen ->
+                    "AKUN DIBEKUKAN - ${frozenReason.ifBlank { "VPN/proxy mati" }}, halaman latar berhenti\n$regionLine" to Color(0xFFB91C1C)
+                wgUp ->
+                    "VPN CEPAT NYALA - aman masuk akun\n$regionLine" to Color(0xFF1B7A43)
+                else ->
+                    "VPN MATI - tap VPN Cepat, login Proton dulu\n$regionLine" to MuseColors.TextSecondary
             }
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -682,79 +720,34 @@ private fun AccountsPage(
                 }
             }
         } else {
-            // Swipeable stacked wallet card deck (gradient + frosted blur + swap sound)
-            item(key = "card_deck", contentType = "card_deck") {
-                SwipeableAccountCardDeck(
-                    accounts = filteredAccounts,
-                    frontIndex = frontIndex.coerceIn(0, filteredAccounts.lastIndex),
-                    warmAccountIds = warmAccountIds,
-                    onSwipeNext = { selectCardIndex(frontIndex + 1) },
-                    onSwipePrev = { selectCardIndex(frontIndex - 1) },
-                    onSelectIndex = { selectCardIndex(it) },
-                    onInspectFront = { onInspectAccount(it) },
-                    onEnterAccount = { onOpenAccount(it) },
-                    onEditAvatar = { onEditAvatar(it) },
-                    modifier = Modifier.padding(horizontal = 20.dp)
-                )
+            item(key = "grid_label", contentType = "section_label") {
+                Text("Pilih akun buat chat", style = MaterialTheme.typography.labelMedium,
+                    color = MuseColors.TextMuted, modifier = Modifier.padding(horizontal = 22.dp))
             }
-
-            // Section header for clean quick-jump list (matches "LAST ACTIONS" / "Subscriptions")
-            item(key = "list_label", contentType = "section_label") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 22.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "SEMUA KARTU (${filteredAccounts.size})",
-                        style = MaterialTheme.typography.labelMedium.copy(letterSpacing = 0.6.sp),
-                        color = MuseColors.TextMuted
-                    )
-                    Text(
-                        text = "Geser kartu ke kiri atau kanan",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MuseColors.TextMuted
-                    )
+            val gridRows = filteredAccounts.withIndex().toList().chunked(2)
+            items(items = gridRows, key = { r -> "grid_" + r.joinToString("_") { it.value.id } },
+                contentType = { "account_grid_row" }) { rowItems ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    rowItems.forEach { indexed ->
+                        GridAccountCard(account = indexed.value, index = accounts.indexOf(indexed.value),
+                            isWarm = indexed.value.id in warmAccountIds,
+                            onOpen = { onOpenAccount(indexed.value) },
+                            onInspect = { onInspectAccount(indexed.value) },
+                            onAvatarClick = { onEditAvatar(indexed.value) },
+                            modifier = Modifier.weight(1f))
+                    }
+                    if (rowItems.size == 1) {
+                        AddGridCard(onClick = onAddAccountClick, modifier = Modifier.weight(1f))
+                    }
                 }
             }
-
-            // Compact 3-column mini-card grid so user never has to scroll far
-            val miniGridRows = filteredAccounts.withIndex().toList().chunked(3)
-            items(
-                items = miniGridRows,
-                key = { row -> "mini_row_" + row.joinToString("_") { it.value.id } },
-                contentType = { "mini_grid_row" }
-            ) { rowItems ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    rowItems.forEach { indexed ->
-                        val index = indexed.index
-                        val account = indexed.value
-                        val isSelected = index == frontIndex
-                        val isWarm = account.id in warmAccountIds
-                        CompactMiniAccountTile(
-                            account = account,
-                            isFrontCard = isSelected,
-                            isWarmInRam = isWarm,
-                            onTileClick = {
-                                if (!isSelected) {
-                                    selectCardIndex(index)
-                                } else {
-                                    onInspectAccount(account)
-                                }
-                            },
-                            onEnterClick = { onOpenAccount(account) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    repeat(3 - rowItems.size) {
-                        Spacer(modifier = Modifier.weight(1f))
+            if (filteredAccounts.size % 2 == 0) {
+                item(key = "add_card", contentType = "add_card") {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        AddGridCard(onClick = onAddAccountClick, modifier = Modifier.weight(1f))
+                        Spacer(Modifier.weight(1f))
                     }
                 }
             }
@@ -1987,6 +1980,12 @@ private fun EditorialBottomNavBar(
                 onClick = { onTabSelected(HomeTab.GROUP_ROOM) }
             )
             BottomNavIconItem(
+                icon = Icons.Rounded.AutoStories,
+                label = "Skill",
+                selected = selectedTab == HomeTab.SKILL,
+                onClick = { onTabSelected(HomeTab.SKILL) }
+            )
+            BottomNavIconItem(
                 icon = Icons.Rounded.Settings,
                 label = "Pengaturan",
                 selected = selectedTab == HomeTab.SETTINGS,
@@ -2133,6 +2132,7 @@ private fun ChangeAvatarSheet(
     account: MuseAccount,
     onDismiss: () -> Unit,
     onPickFromGallery: () -> Unit,
+    onPickPixelAvatar: (Int) -> Unit = {},
     onSaveStyle: (accentId: String, iconId: String, clearPhoto: Boolean) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -2177,6 +2177,27 @@ private fun ChangeAvatarSheet(
                         style = MaterialTheme.typography.bodySmall,
                         color = MuseColors.TextSecondary
                     )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Avatar Pixel (90 pilihan)", style = MaterialTheme.typography.labelLarge,
+                    color = MuseColors.TextPrimary)
+                // Grid 5 kolom x 18 baris (90 avatar), bisa digeser, tap = simpan per akun
+                Column(
+                    modifier = Modifier.heightIn(max = 340.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    (0 until PIXEL_AVATAR_COUNT).chunked(5).forEach { rowIdx ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            rowIdx.forEach { idx ->
+                                Box(Modifier.clickable { onPickPixelAvatar(idx) }) {
+                                    PixelAvatar(index = idx, size = 56.dp)
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2648,7 +2669,8 @@ private fun AppUpdateDialog(
     downloadError: String?,
     hasDownloadedApk: Boolean,
     onDismiss: () -> Unit,
-    onDownloadOrInstall: () -> Unit
+    onDownloadOrInstall: () -> Unit,
+    onSkipVersion: () -> Unit = {}
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2675,7 +2697,7 @@ private fun AppUpdateDialog(
                 }
                 Column {
                     Text(
-                        text = "Update Tersedia",
+                        text = "Versi ${updateInfo.latestVersion} tersedia",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = MuseColors.TextPrimary
                     )
@@ -2751,6 +2773,11 @@ private fun AppUpdateDialog(
                     }
                 }
 
+                Text(
+                    text = "Update dari rilis Muse Multi Clean kita sendiri, tanda tangan dan package sama, data akun tetap. SHA-256 dicocokkan sebelum pasang, tidak cocok ditolak.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MuseColors.TextSecondary
+                )
                 if (!downloadError.isNullOrBlank()) {
                     Text(
                         text = downloadError,
@@ -2781,11 +2808,13 @@ private fun AppUpdateDialog(
             }
         },
         dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                enabled = !isDownloading
-            ) {
-                Text("Nanti", color = MuseColors.TextSecondary)
+            Row {
+                TextButton(onClick = onSkipVersion, enabled = !isDownloading) {
+                    Text("Lewati versi ini", color = MuseColors.TextSecondary)
+                }
+                TextButton(onClick = onDismiss, enabled = !isDownloading) {
+                    Text("Nanti", color = MuseColors.TextSecondary)
+                }
             }
         }
     )
@@ -3060,4 +3089,112 @@ private fun WgVpnDialog(
             }
         }
     )
+}
+
+@Composable
+private fun WorkingPulseDot() {
+    val alpha = remember { Animatable(1f) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            alpha.animateTo(0.25f, tween(550))
+            alpha.animateTo(1f, tween(550))
+        }
+    }
+    Box(Modifier.size(11.dp).clip(CircleShape)
+        .background(MuseColors.StatusLive.copy(alpha = alpha.value)))
+}
+
+@Composable
+private fun GridAccountCard(account: MuseAccount, index: Int, isWarm: Boolean,
+    onOpen: () -> Unit, onInspect: () -> Unit, onAvatarClick: () -> Unit = {}, modifier: Modifier = Modifier) {
+    val used = account.usageQuota?.weeklyUsedPercent
+    Surface(onClick = onOpen, shape = RoundedCornerShape(20.dp), color = MuseColors.SurfaceWhite,
+        border = BorderStroke(1.dp, MuseColors.BorderSubtle), modifier = modifier) {
+        Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(Modifier.clickable { onAvatarClick() }) {
+                PixelAvatar(index = if (account.pixelAvatarIndex >= 0) account.pixelAvatarIndex else index, size = 76.dp)
+            }
+            Text("Ketuk avatar buat ganti", style = MaterialTheme.typography.labelSmall, color = MuseColors.TextMuted)
+            Text(account.label, style = MaterialTheme.typography.titleSmall,
+                color = MuseColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(account.lastOpenedText, style = MaterialTheme.typography.bodySmall,
+                color = MuseColors.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            // Kuota mingguan
+            if (used != null) {
+                val sisa = (100 - used).coerceIn(0, 100)
+                QuotaBar(label = "Mingguan sisa $sisa% · terpakai $used%", sisa = sisa)
+            } else {
+                Text("Kuota mingguan belum terbaca", style = MaterialTheme.typography.bodySmall,
+                    color = MuseColors.TextMuted)
+            }
+            // Kuota token (additional tokens dari observer)
+            val tokenUsed = account.usageQuota?.additionalUsedPercent
+            val tokenLeft = account.usageQuota?.additionalLeftText?.takeIf { it.isNotBlank() }
+            if (tokenUsed != null) {
+                val sisaT = (100 - tokenUsed).coerceIn(0, 100)
+                QuotaBar(label = "Token sisa $sisaT% · terpakai $tokenUsed%" +
+                    (if (tokenLeft != null) " ($tokenLeft)" else ""), sisa = sisaT)
+            } else if (tokenLeft != null) {
+                Text("Token: $tokenLeft", style = MaterialTheme.typography.bodySmall,
+                    color = MuseColors.TextSecondary)
+            } else {
+                Text("Kuota token belum terbaca", style = MaterialTheme.typography.bodySmall,
+                    color = MuseColors.TextMuted)
+            }
+            if (account.isWorking) {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    WorkingPulseDot()
+                    Text("Lagi kerja…", style = MaterialTheme.typography.bodySmall,
+                        color = MuseColors.StatusLive, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Text(if (isWarm) "Sedang aktif · ketuk buat chat" else "Ketuk buat chat",
+                    style = MaterialTheme.typography.bodySmall, color = MuseColors.Accent)
+            }
+            Text("Detail", style = MaterialTheme.typography.bodySmall, color = MuseColors.TextMuted,
+                modifier = Modifier.clickable { onInspect() }.padding(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun AddGridCard(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(onClick = onClick, shape = RoundedCornerShape(20.dp), color = MuseColors.SurfaceWhite,
+        border = BorderStroke(1.dp, MuseColors.BorderSubtle), modifier = modifier) {
+        Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(Modifier.size(76.dp), contentAlignment = Alignment.Center) {
+                Text("+", style = MaterialTheme.typography.headlineLarge, color = MuseColors.TextMuted)
+            }
+            Text("Tambah akun", style = MaterialTheme.typography.titleSmall, color = MuseColors.TextPrimary)
+            Text("Akun baru", style = MaterialTheme.typography.bodySmall, color = MuseColors.TextMuted)
+        }
+    }
+}
+
+@Composable
+private fun QuotaBar(label: String, sisa: Int) {
+    // Garis loading kuota yang jelas: bar tebal + angka persen di samping.
+    // Warna: hijau sisa banyak, kuning menipis, merah kritis.
+    val barColor = when {
+        sisa <= 15 -> MuseColors.StatusDanger
+        sisa <= 50 -> androidx.compose.ui.graphics.Color(0xFFE8A13A)
+        else -> MuseColors.StatusLive
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.weight(1f).height(10.dp).clip(RoundedCornerShape(5.dp))
+                .background(MuseColors.SurfaceMuted)) {
+                Box(Modifier.fillMaxWidth(sisa / 100f).fillMaxHeight()
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(barColor))
+            }
+            Text("$sisa%", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = barColor)
+        }
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MuseColors.TextSecondary)
+    }
 }

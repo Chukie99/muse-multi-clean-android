@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.view.Display
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -39,6 +40,8 @@ import com.museai.container.ui.AddAccountSheet
 import com.museai.container.ui.CardSoundEffects
 import com.museai.container.ui.DailyActivityPoint
 import com.museai.container.ui.GroupRoomPage
+import com.museai.container.ui.TeamMessage
+import com.museai.container.ui.TeamRoomPage
 import com.museai.container.ui.HomeTab
 import com.museai.container.ui.HomeTelemetry
 import com.museai.container.ui.MuseAccount
@@ -47,6 +50,7 @@ import com.museai.container.ui.MuseVaultTheme
 import com.museai.container.ui.WebViewWorkspaceScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -91,9 +95,17 @@ class MainActivity : ComponentActivity() {
         pendingWgConfig = null
         if (result.resultCode == RESULT_OK && config != null) {
             WgManager.start(this, config) { msg ->
+                if (WgManager.isUp) {
+                    ProxyManager.applyForAccount(this, accounts.firstOrNull { it.id == activeAccountId }, wgUp = true) {
+                        evaluateKillSwitch(forceRegionCheck = true)
+                    }
+                } else {
+                    evaluateKillSwitch()
+                }
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }
         } else {
+            evaluateKillSwitch()
             Toast.makeText(this, "Izin VPN ditolak, VPN cepat tidak nyala.", Toast.LENGTH_LONG).show()
         }
     }
@@ -114,7 +126,85 @@ class MainActivity : ComponentActivity() {
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
             WgManager.start(this, config) { msg ->
+                if (WgManager.isUp) {
+                    ProxyManager.applyForAccount(this, accounts.firstOrNull { it.id == activeAccountId }, wgUp = true) {
+                        evaluateKillSwitch(forceRegionCheck = true)
+                    }
+                } else {
+                    evaluateKillSwitch()
+                }
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /** VPN baru nyala: cek negara IP otomatis, region halaman mengikuti. */
+    private fun refreshRegionFromIp(account: MuseAccount? = null, timeoutMs: Int = 12000, done: ((Boolean) -> Unit)? = null) {
+        val before = RegionStore.current(this)
+        IpChecker.check(this, account, timeoutMs) { result ->
+            val success = result.startsWith("IP:")
+            val after = RegionStore.current(this)
+            if (success && after != null) {
+                webViewManager.applyRegionToAll(this, profileChanged = before != after)
+                Toast.makeText(this, "Region halaman: ${after.label}", Toast.LENGTH_LONG).show()
+            }
+            done?.invoke(success)
+        }
+    }
+
+    // ---- KILL SWITCH (v39) ----
+    // Akun terkunci di dashboard saja tidak cukup: WebView hangat tetap
+    // jalan di belakang layar dan polling-nya bisa bocor IP asli begitu
+    // VPN mati. Jalur tidak aman -> semua WebView akun dibekukan.
+    // Cair hanya sesudah jalur aman DAN region IP terverifikasi ulang.
+    private fun validProxyRoute(account: MuseAccount): Boolean =
+        account.proxyEnabled &&
+            account.proxyScheme.lowercase() in listOf("http", "socks5") &&
+            account.proxyHost.isNotBlank() &&
+            account.proxyPort in 1..65535
+
+    private fun routeSafe(): Boolean {
+        if (WgManager.isUp) return true
+        val rule = ProxyManager.activeProxyRule
+        return accounts.any { account ->
+            validProxyRoute(account) &&
+                rule == "${account.proxyScheme.lowercase()}://${account.proxyHost.trim()}:${account.proxyPort}"
+        }
+    }
+
+    private fun evaluateKillSwitch(forceRegionCheck: Boolean = false) {
+        if (!routeSafe()) {
+            val wasFrozen = MuseWebViewManager.frozen
+            webViewManager.freezeAll(
+                if (WgManager.isUp) "proxy tidak valid" else "VPN/proxy mati"
+            )
+            if (!wasFrozen && activeAccountId != null) {
+                Toast.makeText(
+                    this,
+                    "VPN/proxy mati: akun dibekukan, halaman latar berhenti biar IP asli tidak bocor.",
+                    Toast.LENGTH_LONG
+                ).show()
+                returnToHome()
+            }
+            return
+        }
+        if (!MuseWebViewManager.frozen) return
+        val now = SystemClock.elapsedRealtime()
+        if (thawCheckPending) return
+        if (!forceRegionCheck && now - lastThawAttemptMs < 15_000L) return
+        thawCheckPending = true
+        lastThawAttemptMs = now
+        val account = accounts.firstOrNull { it.id == activeAccountId }
+            ?: accounts.firstOrNull { validProxyRoute(it) }
+        refreshRegionFromIp(account) { success ->
+            thawCheckPending = false
+            if (success && routeSafe()) {
+                webViewManager.thawAll()
+                Toast.makeText(
+                    this,
+                    "Region terverifikasi, akun dicairkan.",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }
@@ -128,7 +218,41 @@ class MainActivity : ComponentActivity() {
 
         val data = result.data
         val uris = parseFileChooserResult(result.resultCode, data)
+        // Hasil pilih file WAJIB terlihat, jangan diam: sukses tampilkan
+        // nama/jumlah file, batal/gagal tampilkan alasannya.
+        if (!uris.isNullOrEmpty()) {
+            val names = uris.map { displayNameForUri(it) }
+            val message = if (names.size == 1) {
+                "File terpilih: ${names.first()}"
+            } else {
+                "${names.size} file terpilih: ${names.joinToString(", ")}"
+            }
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        } else if (result.resultCode != Activity.RESULT_OK) {
+            Toast.makeText(this, "Pilih file dibatalkan", Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(
+                this,
+                "Gagal memilih file, tidak ada file yang diterima. Coba lagi.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
         callback.onReceiveValue(uris)
+    }
+
+    private fun displayNameForUri(uri: Uri): String {
+        val queried = runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) cursor.getString(idx) else null
+                    } else null
+                }
+        }.getOrNull()
+        return queried?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: uri.toString()
     }
 
     private var accounts by mutableStateOf<List<MuseAccount>>(emptyList())
@@ -137,6 +261,15 @@ class MainActivity : ComponentActivity() {
     private var activeAccountId by mutableStateOf<String?>(null)
     private var showAddSheet by mutableStateOf(false)
     private var pendingWgConfig: String? = null
+    // Grup Tim lokal (v40): pesan, peserta terpilih, status giliran
+    private var teamMessages by mutableStateOf<List<TeamMessage>>(emptyList())
+    private var teamSelectedIds by mutableStateOf<Set<String>>(emptySet())
+    private var teamRunning by mutableStateOf(false)
+    private var teamStatus by mutableStateOf("")
+    private var teamJob: Job? = null
+    private var teamMessageSeq = 0L
+    private var thawCheckPending = false
+    private var lastThawAttemptMs = 0L
     private var telemetry by mutableStateOf(HomeTelemetry())
     private var dailyActivity by mutableStateOf<List<DailyActivityPoint>>(emptyList())
     private var cookieAccountIds by mutableStateOf<Set<String>>(emptySet())
@@ -157,6 +290,7 @@ class MainActivity : ComponentActivity() {
     private var downloadError by mutableStateOf<String?>(null)
     private var downloadedApkFile by mutableStateOf<File?>(null)
     private var cardSoundEnabled by mutableStateOf(true)
+    private var hasUndoRestore by mutableStateOf(false)
     private var backgroundMonitorEnabled by mutableStateOf(true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -185,6 +319,17 @@ class MainActivity : ComponentActivity() {
             }
         )
         accounts = accountRepository.loadAccounts()
+        teamSelectedIds = accounts.map { it.id }.toSet()
+        WgManager.onStateChanged = { evaluateKillSwitch(forceRegionCheck = true) }
+        if (!routeSafe()) {
+            webViewManager.freezeAll("VPN/proxy belum nyala")
+        }
+        lifecycleScope.launch {
+            while (true) {
+                delay(2000L)
+                evaluateKillSwitch()
+            }
+        }
         dailyActivity = accountRepository.loadRecentDailyActivity()
         installedVersion = GitHubUpdateManager.getInstalledVersionName(this)
         val appPrefs = getSharedPreferences("muse_app_prefs", MODE_PRIVATE)
@@ -194,6 +339,7 @@ class MainActivity : ComponentActivity() {
         MuseNotificationHelper.ensureChannels(this)
         requestNotificationPermissionIfNeeded()
         handleNotificationIntent(intent)
+        hasUndoRestore = BackupManager.hasUndo(this)
         checkForAppUpdate(manual = false)
 
         if (!webViewManager.isMultiProfileSupported) {
@@ -275,11 +421,33 @@ class MainActivity : ComponentActivity() {
                     AccountSwitcherScreen(
                         accounts = accounts,
                         groupRoomContent = {
-                            GroupRoomPage(
-                                room = groupRoom,
-                                warmAccountIds = warmAccountIds,
-                                onOpenAccount = ::openAccount,
-                                onWakeAccount = ::warmGroupRoomAgent
+                            TeamRoomPage(
+                                accounts = accounts,
+                                messages = teamMessages,
+                                selectedIds = teamSelectedIds,
+                                running = teamRunning,
+                                statusText = teamStatus,
+                                onToggleParticipant = { target ->
+                                    teamSelectedIds = if (target.id in teamSelectedIds) {
+                                        teamSelectedIds - target.id
+                                    } else {
+                                        teamSelectedIds + target.id
+                                    }
+                                },
+                                onRoleChange = { target, role ->
+                                    updateAccountField(target.id) { it.copy(teamRole = role) }
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Peran ${target.label}: ${role.ifBlank { "dikosongkan" }}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                onSendTask = { task -> runTeamTask(task) },
+                                onStop = { stopTeamTask() },
+                                onClearMessages = {
+                                    teamMessages = emptyList()
+                                    teamStatus = ""
+                                }
                             )
                         },
                         selectedHomeTab = selectedHomeTab,
@@ -293,13 +461,29 @@ class MainActivity : ComponentActivity() {
                         onOpenAccount = { target -> openAccount(target) },
                         onAddAccountClick = { showAddSheet = true },
                         onRenameAccount = { target, newLabel -> renameAccount(target, newLabel) },
+                        onPickPixelAvatar = { target, idx ->
+                            updateAccountField(target.id) { it.copy(pixelAvatarIndex = idx) }
+                        },
                         onUpdateProxy = { target, enabled, scheme, country, host, port, username, password ->
                             updateAccountProxy(target, enabled, scheme, country, host, port, username, password)
                         },
                         onBroadcast = { prompt, targets -> runBroadcast(prompt, targets) },
-                        onCheckIp = { account, callback -> IpChecker.check(this@MainActivity, account, callback) },
+                        onCheckIp = { account, callback ->
+                            val before = RegionStore.current(this@MainActivity)
+                            IpChecker.check(this@MainActivity, account) { result ->
+                                val after = RegionStore.current(this@MainActivity)
+                                if (result.startsWith("IP:") && after != null) {
+                                    webViewManager.applyRegionToAll(this@MainActivity, profileChanged = before != after)
+                                    if (routeSafe() && MuseWebViewManager.frozen) {
+                                        webViewManager.thawAll()
+                                    }
+                                }
+                                callback(result)
+                            }
+                        },
                         onWgStart = { config -> if (config == "__proton_login__") protonLauncher.launch(Intent(this@MainActivity, ProtonActivity::class.java)) else startWgVpn(config) },
                         onWgStop = {
+                            webViewManager.freezeAll("VPN dimatikan")
                             WgManager.stop(this@MainActivity) { msg ->
                                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                             }
@@ -353,6 +537,58 @@ class MainActivity : ComponentActivity() {
                             getSharedPreferences("muse_app_prefs", MODE_PRIVATE)
                                 .edit().putBoolean("card_sound_enabled", enabled).apply()
                         },
+                        onSkipUpdateVersion = {
+                            availableUpdate?.let { info ->
+                                getSharedPreferences("muse_app_prefs", MODE_PRIVATE).edit()
+                                    .putString("skipped_update_version", info.latestVersion).apply()
+                                Toast.makeText(this@MainActivity, "Versi ${info.latestVersion} dilewati", Toast.LENGTH_SHORT).show()
+                            }
+                            showUpdateDialog = false
+                            availableUpdate = null
+                        },
+                        onExportBackup = { password, uri, callback ->
+                            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                val msg = runCatching { BackupManager.exportEncrypted(this@MainActivity, accounts, password, uri) }
+                                    .getOrElse { "Gagal buat backup: ${it.message}" }
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    callback(msg); Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        onImportBackup = { password, uri, callback ->
+                            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                val result = runCatching { BackupManager.importEncrypted(this@MainActivity, password, uri) }
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    result.onSuccess { (msg, restored) ->
+                                        accounts = restored
+                                        teamSelectedIds = restored.map { it.id }.toSet()
+                                        hasUndoRestore = BackupManager.hasUndo(this@MainActivity)
+                                        evaluateKillSwitch(forceRegionCheck = true)
+                                        callback(msg); Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                    }.onFailure { err ->
+                                        val msg = err.message ?: "Restore gagal, data lama tidak berubah"
+                                        callback(msg); Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            }
+                        },
+                        onUndoRestore = { callback ->
+                            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                val result = runCatching { BackupManager.undoLastRestore(this@MainActivity) }
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    result.onSuccess { (msg, restored) ->
+                                        accounts = restored
+                                        teamSelectedIds = restored.map { it.id }.toSet()
+                                        hasUndoRestore = BackupManager.hasUndo(this@MainActivity)
+                                        callback(msg); Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                    }.onFailure { err ->
+                                        val msg = err.message ?: "Gagal membatalkan restore"
+                                        callback(msg); Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            }
+                        },
+                        hasUndoRestore = hasUndoRestore,
                         onToggleBackgroundMonitor = { enabled ->
                             backgroundMonitorEnabled = enabled
                             getSharedPreferences("muse_app_prefs", MODE_PRIVATE)
@@ -407,6 +643,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onScheduledTasksUpdated = { tasks ->
                                     updateAccountField(account.id) { it.copy(scheduledTasks = tasks) }
+                                },
+                                onWorkingChanged = { working ->
+                                    updateAccountField(account.id) { it.copy(isWorking = working) }
                                 }
                             )
                             webViewManager.getOrCreateWebView(
@@ -435,6 +674,10 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onBackToAccounts = { returnToHome() },
+                        onTestDownload = { webViewManager.testSaveToDownloads(this@MainActivity) },
+                        onTestHttpsDownload = { webViewManager.testHttpsDownload(this@MainActivity, activeAccountId ?: "") },
+                        onTestRegion = { webViewManager.testRegionPage(this@MainActivity, activeAccountId ?: "") },
+                        onShowFileChooser = ::launchFileChooser,
                         onOpenGroupRoom = {
                             selectedHomeTab = HomeTab.GROUP_ROOM
                             returnToHome()
@@ -446,6 +689,7 @@ class MainActivity : ComponentActivity() {
                         onWebAction = { testId ->
                             webViewManager.triggerWebAction(activeAccount.id, testId)
                         },
+                        vpnUp = WgManager.isUp,
                         onWebViewDetached = { detachedAccountId ->
                             if (backgroundMonitorEnabled) {
                                 webViewManager.attachToBackgroundHost(detachedAccountId, backgroundWebViewHost)
@@ -462,8 +706,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        evaluateKillSwitch()
         val currentId = activeAccountId
-        webViewManager.resumeAllWarmWebViews()
+        if (!MuseWebViewManager.frozen) {
+            webViewManager.resumeAllWarmWebViews()
+        }
         if (groupRoom.activeDispatchAccountIds.isNotEmpty()) {
             webViewManager.nudgeWarmWebViews(groupRoom.activeDispatchAccountIds)
             groupRoom.refreshNow()
@@ -484,8 +731,14 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         flushActiveSessionDuration()
         webViewManager.flushAllCookies()
-        // Keep active Muse Space dispatch WebViews running across brief minimizes
-        webViewManager.pauseAllWebViews(exceptIds = groupRoom.activeDispatchAccountIds)
+        // Keep active Muse Space dispatch WebViews running across brief minimizes,
+        // kecuali kill switch beku / jalur tidak aman: semua berhenti.
+        if (MuseWebViewManager.frozen || !routeSafe()) {
+            evaluateKillSwitch()
+            webViewManager.pauseAllWebViews()
+        } else {
+            webViewManager.pauseAllWebViews(exceptIds = groupRoom.activeDispatchAccountIds)
+        }
         super.onPause()
     }
 
@@ -496,6 +749,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun warmGroupRoomAgents() {
+        if (MuseWebViewManager.frozen || !routeSafe()) {
+            evaluateKillSwitch()
+            return
+        }
         val toWarm = groupRoom.members.filter { it.hasSavedCookie }.take(6)
         toWarm.forEach { groupRoom.markUnreadSuppressed(it.account.id, 10_000L) }
         lifecycleScope.launch {
@@ -509,6 +766,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun warmGroupRoomAgent(account: MuseAccount) {
+        if (MuseWebViewManager.frozen || !entryAllowed(account)) {
+            evaluateKillSwitch()
+            Toast.makeText(this, "Akun dibekukan: nyalakan VPN/proxy aman dulu.", Toast.LENGTH_LONG).show()
+            return
+        }
         val member = groupRoom.members.firstOrNull { it.account.id == account.id } ?: return
         if (!member.hasSavedCookie) return
         groupRoom.markUnreadSuppressed(member.account.id, 10_000L)
@@ -522,13 +784,40 @@ class MainActivity : ComponentActivity() {
 
     private fun runBroadcast(prompt: String, targets: List<MuseAccount>) {
         if (prompt.isBlank() || targets.isEmpty()) return
+        if (targets.any { !entryAllowed(it) }) {
+            Toast.makeText(
+                this,
+                "Broadcast ditahan: ada akun tanpa VPN/proxy aman. Nyalakan VPN dulu.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         Toast.makeText(this, "Broadcast mulai ke ${targets.size} akun...", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
+            if (MuseWebViewManager.frozen) {
+                // Proxy target pertama dipasang dulu supaya jalur terbukti aman,
+                // lalu tunggu region terverifikasi + cair sebelum kirim.
+                ProxyManager.applyForAccount(this@MainActivity, targets.first(), wgUp = WgManager.isUp)
+                evaluateKillSwitch(forceRegionCheck = true)
+                var waitedMs = 0L
+                while (MuseWebViewManager.frozen && waitedMs < 20_000L) {
+                    delay(500L)
+                    waitedMs += 500L
+                }
+                if (MuseWebViewManager.frozen) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Broadcast batal: akun masih dibekukan, region belum terverifikasi.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+            }
             var ok = 0
             val failed = mutableListOf<String>()
             for (target in targets) {
                 // Proxy mengikuti akun tujuan sebelum WebView-nya dibangunkan
-                val proxyStatus = ProxyManager.applyForAccount(this@MainActivity, target)
+                val proxyStatus = ProxyManager.applyForAccount(this@MainActivity, target, wgUp = WgManager.isUp)
                 val result = spaceWebViewBridge.broadcastPrompt(target, prompt) { progress ->
                     Toast.makeText(this@MainActivity, progress, Toast.LENGTH_SHORT).show()
                 }
@@ -536,12 +825,137 @@ class MainActivity : ComponentActivity() {
                 warmAccountIds = webViewManager.warmAccountIds
                 delay(1500)
             }
+            // Kembalikan proxy ke akun yang sedang dibuka sesudah broadcast,
+            // jangan tinggalkan proxy akun tujuan terakhir (halaman macet 0%).
+            accounts.firstOrNull { it.id == activeAccountId }?.let {
+                ProxyManager.applyForAccount(this@MainActivity, it, wgUp = WgManager.isUp)
+            }
             val msg = if (failed.isEmpty()) {
                 "Broadcast terkirim ke $ok akun."
             } else {
                 "Broadcast terkirim ke $ok akun. Gagal: ${failed.joinToString(", ")}. Cek login akun itu."
             }
             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun addTeamMessage(accountId: String?, label: String, role: String, text: String, isError: Boolean = false) {
+        teamMessages = teamMessages + TeamMessage(
+            id = ++teamMessageSeq,
+            accountId = accountId,
+            senderLabel = label,
+            role = role,
+            text = text,
+            isError = isError
+        )
+    }
+
+    private fun stopTeamTask() {
+        teamJob?.cancel()
+        teamJob = null
+        teamRunning = false
+        teamStatus = "Tim dihentikan."
+    }
+
+    /**
+     * Grup Tim lokal: tugas diteruskan bergantian ke peserta terpilih.
+     * Tiap akun menerima konteks peran + jawaban peserta sebelumnya.
+     * Semua jalan di HP ini, tanpa server luar. Gate VPN/beku dihormati.
+     */
+    private fun runTeamTask(task: String) {
+        if (teamRunning) return
+        val participants = accounts.filter { it.id in teamSelectedIds }
+        if (participants.isEmpty()) {
+            Toast.makeText(this, "Centang dulu peserta timnya.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (participants.any { !entryAllowed(it) }) {
+            Toast.makeText(
+                this,
+                "Grup Tim ditahan: ada akun tanpa VPN/proxy aman. Nyalakan VPN dulu.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        addTeamMessage(null, "Bos", "", task)
+        teamRunning = true
+        teamStatus = "Tim mulai kerja..."
+        teamJob = lifecycleScope.launch {
+            try {
+                if (MuseWebViewManager.frozen) {
+                    ProxyManager.applyForAccount(this@MainActivity, participants.first(), wgUp = WgManager.isUp)
+                    evaluateKillSwitch(forceRegionCheck = true)
+                    var waitedMs = 0L
+                    while (MuseWebViewManager.frozen && waitedMs < 20_000L) {
+                        delay(500L)
+                        waitedMs += 500L
+                    }
+                    if (MuseWebViewManager.frozen) {
+                        addTeamMessage(null, "Sistem", "", "Tim batal: akun masih dibekukan, region belum terverifikasi. Nyalakan VPN lalu coba lagi.", isError = true)
+                        return@launch
+                    }
+                }
+                val roster = participants.joinToString("\n") {
+                    "- ${it.label}: ${it.teamRole.ifBlank { "anggota tim" }}"
+                }
+                val previousAnswers = mutableListOf<String>()
+                for (member in participants) {
+                    if (!routeSafe()) {
+                        addTeamMessage(null, "Sistem", "", "Tim berhenti: VPN/proxy mati di tengah jalan, akun dibekukan.", isError = true)
+                        break
+                    }
+                    val role = member.teamRole.ifBlank { "anggota tim" }
+                    teamStatus = "Giliran ${member.label} ($role)..."
+                    val contextBlock = if (previousAnswers.isEmpty()) {
+                        "Kamu peserta pertama yang kerja."
+                    } else {
+                        "Hasil kerja peserta sebelumnya:\n" + previousAnswers.joinToString("\n\n")
+                    }
+                    val prompt = """
+                        Kamu anggota tim kerja lokal. Peranmu: $role. Namamu di tim: ${member.label}.
+                        Susunan tim:
+                        $roster
+
+                        Tugas dari bos:
+                        $task
+
+                        $contextBlock
+
+                        Kerjakan bagian sesuai peranmu ($role) saja, jangan ambil jobdesk peran lain.
+                        Jawab langsung hasil kerjamu dalam Bahasa Indonesia, jelas dan bisa dipakai peserta berikutnya.
+                    """.trimIndent()
+                    ProxyManager.applyForAccount(this@MainActivity, member, wgUp = WgManager.isUp)
+                    val result = spaceWebViewBridge.dispatchTeamTurn(member, prompt) { progress ->
+                        teamStatus = progress
+                    }
+                    result.fold(
+                        onSuccess = { reply ->
+                            addTeamMessage(member.id, member.label, role, reply)
+                            previousAnswers += "[${member.label} - $role]\n$reply"
+                        },
+                        onFailure = { error ->
+                            if (error is kotlinx.coroutines.CancellationException) throw error
+                            addTeamMessage(
+                                member.id, member.label, role,
+                                error.message ?: "Gagal menjawab.",
+                                isError = true
+                            )
+                        }
+                    )
+                    warmAccountIds = webViewManager.warmAccountIds
+                    delay(1200L)
+                }
+                teamStatus = "Tim selesai. Lo bisa kirim tugas lanjutan."
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                teamStatus = "Tim dihentikan."
+                throw cancelled
+            } finally {
+                teamRunning = false
+                teamJob = null
+                accounts.firstOrNull { it.id == activeAccountId }?.let {
+                    ProxyManager.applyForAccount(this@MainActivity, it, wgUp = WgManager.isUp)
+                }
+            }
         }
     }
 
@@ -570,6 +984,9 @@ class MainActivity : ComponentActivity() {
             },
             onScheduledTasksUpdated = { tasks ->
                 updateAccountField(account.id) { it.copy(scheduledTasks = tasks) }
+            },
+            onWorkingChanged = { working ->
+                updateAccountField(account.id) { it.copy(isWorking = working) }
             }
         )
 
@@ -592,10 +1009,12 @@ class MainActivity : ComponentActivity() {
         if (activeAccountId != account.id) {
             webViewManager.attachToBackgroundHost(account.id, backgroundWebViewHost)
         }
-        webView.resumeTimers()
-        webView.onResume()
-        if (webView.url.isNullOrBlank() || webView.url == "about:blank") {
-            webView.loadUrl(webViewManager.getSavedOrDefaultUrl(this, account))
+        if (!MuseWebViewManager.frozen) {
+            webView.resumeTimers()
+            webView.onResume()
+            if (webView.url.isNullOrBlank() || webView.url == "about:blank") {
+                webView.loadUrl(webViewManager.getSavedOrDefaultUrl(this, account))
+            }
         }
         return webView
     }
@@ -684,8 +1103,10 @@ class MainActivity : ComponentActivity() {
         if (leavingId != null) {
             updateAccountField(leavingId) { if (it.unreadCount > 0) it.copy(unreadCount = 0) else it }
         }
-        // Keep warm WebViews running while inside the app so incoming messages trigger in-app badges
+        // Keep warm WebViews running while inside the app so incoming messages trigger in-app badges,
+        // kecuali jalur sudah tidak aman: kill switch membekukan semuanya.
         activeAccountId = null
+        evaluateKillSwitch()
         refreshTelemetry(probeNetwork = true, checkCookies = true)
     }
 
@@ -739,6 +1160,41 @@ class MainActivity : ComponentActivity() {
             showEntryBlocked()
             return
         }
+        if (MuseWebViewManager.frozen && WgManager.isUp) {
+            evaluateKillSwitch(forceRegionCheck = true)
+            Toast.makeText(
+                this,
+                "Akun masih dibekukan: cek region VPN dulu, tunggu banner cair.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        // Region halaman wajib mengikuti IP VPN saat ini: kalau negara
+        // terverifikasi sudah basi (>10 menit) atau belum pernah dicek,
+        // cek dulu sebelum halaman dimuat. Gagal cek = pakai tersimpan.
+        val regionStale = System.currentTimeMillis() - RegionStore.verifiedAtMs(this) > 10 * 60 * 1000L
+        if (WgManager.isUp && regionStale) {
+            Toast.makeText(this, "Cek region VPN dulu...", Toast.LENGTH_SHORT).show()
+            refreshRegionFromIp(account, timeoutMs = 6000) { success ->
+                if (success && routeSafe() && MuseWebViewManager.frozen) {
+                    webViewManager.thawAll()
+                }
+                if (MuseWebViewManager.frozen && WgManager.isUp) {
+                    Toast.makeText(
+                        this,
+                        "Akun masih dibekukan: region belum terverifikasi, coba lagi sebentar.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    proceedOpenAccount(account)
+                }
+            }
+            return
+        }
+        proceedOpenAccount(account)
+    }
+
+    private fun proceedOpenAccount(account: MuseAccount) {
         if (activeAccountId != null && activeAccountId != account.id) {
             flushActiveSessionDuration()
         }
@@ -762,11 +1218,17 @@ class MainActivity : ComponentActivity() {
         accountRepository.recordDailyOpen()
         dailyActivity = accountRepository.loadRecentDailyActivity()
         sessionStartElapsedMs = SystemClock.elapsedRealtime()
-        activeAccountId = account.id
-        ProxyManager.applyForAccount(this, account)?.let { msg ->
+        // Proxy akun ini diterapkan SEBELUM layar chat dibuka, supaya
+        // WebView tidak memuat halaman dengan proxy akun/broadcast terakhir.
+        // Tunggu proxy benar-benar terpasang/terbersihkan sebelum layar
+        // chat dibuka dan WebView load (clear/set itu async).
+        ProxyManager.applyForAccount(this, account, wgUp = WgManager.isUp) {
+            activeAccountId = account.id
+            webViewManager.setAccountBackgroundState(account.id, inBackground = false)
+            evaluateKillSwitch(forceRegionCheck = true)
+        }?.let { msg ->
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
-        webViewManager.setAccountBackgroundState(account.id, inBackground = false)
     }
 
     private fun createAndOpenAccount(label: String, accentId: String, avatarIconId: String) {
@@ -794,9 +1256,12 @@ class MainActivity : ComponentActivity() {
         accountRepository.recordDailyOpen()
         dailyActivity = accountRepository.loadRecentDailyActivity()
         sessionStartElapsedMs = SystemClock.elapsedRealtime()
-        activeAccountId = newAccount.id
-        // Akun baru tanpa proxy: bersihkan proxy akun sebelumnya (WebView global)
-        ProxyManager.applyForAccount(this, newAccount)
+        // Akun baru tanpa proxy: bersihkan proxy akun sebelumnya dulu,
+        // baru buka layar chat sesudah clear selesai.
+        ProxyManager.applyForAccount(this, newAccount, wgUp = WgManager.isUp) {
+            activeAccountId = newAccount.id
+            evaluateKillSwitch(forceRegionCheck = true)
+        }
     }
 
     private fun updateAccountProxy(
@@ -822,7 +1287,11 @@ class MainActivity : ComponentActivity() {
         }
         val updatedAccount = accounts.firstOrNull { it.id == account.id }
         if (activeAccountId == account.id && updatedAccount != null) {
-            ProxyManager.applyForAccount(this, updatedAccount)
+            ProxyManager.applyForAccount(this, updatedAccount, wgUp = WgManager.isUp) {
+                evaluateKillSwitch(forceRegionCheck = true)
+            }
+        } else {
+            evaluateKillSwitch()
         }
         Toast.makeText(
             this,
@@ -937,12 +1406,20 @@ class MainActivity : ComponentActivity() {
 
         val intent = runCatching {
             fileChooserParams.createIntent().apply {
+                // Izin baca URI hasil pilihan diteruskan eksplisit, supaya
+                // WebView bisa membaca file yang dipilih dari picker sistem.
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 if (fileChooserParams.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 }
             }
-        }.getOrElse {
+        }.getOrElse { err ->
             pendingFileCallback = null
+            Toast.makeText(
+                this,
+                "Gagal membuka pemilih file: ${err.localizedMessage ?: "sebab tidak diketahui"}",
+                Toast.LENGTH_LONG
+            ).show()
             filePathCallback.onReceiveValue(null)
             return false
         }
@@ -950,8 +1427,13 @@ class MainActivity : ComponentActivity() {
         return runCatching {
             fileChooserLauncher.launch(intent)
             true
-        }.getOrElse {
+        }.getOrElse { err ->
             pendingFileCallback = null
+            Toast.makeText(
+                this,
+                "Gagal membuka pemilih file: ${err.localizedMessage ?: "sebab tidak diketahui"}",
+                Toast.LENGTH_LONG
+            ).show()
             filePathCallback.onReceiveValue(null)
             false
         }
@@ -962,11 +1444,13 @@ class MainActivity : ComponentActivity() {
 
         val clipData = data.clipData
         if (clipData != null && clipData.itemCount > 0) {
-            return Array(clipData.itemCount) { index ->
-                clipData.getItemAt(index).uri
-            }
+            val uris = (0 until clipData.itemCount)
+                .mapNotNull { index -> clipData.getItemAt(index).uri }
+                .toTypedArray()
+            if (uris.isNotEmpty()) return uris
         }
         return WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            ?.filterNotNull()?.toTypedArray()?.takeIf { it.isNotEmpty() }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -992,24 +1476,28 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkForAppUpdate(manual: Boolean) {
-        // CLEAN BUILD: in-app auto-update disabled (no REQUEST_INSTALL_PACKAGES).
-        updateStatusMessage = "Update otomatis dimatikan di versi bersih"
-        if (manual) {
-            Toast.makeText(this, "Update otomatis dimatikan di versi bersih", Toast.LENGTH_SHORT).show()
-        }
-        return
         if (isCheckingUpdate) return
+        val prefs = getSharedPreferences("muse_app_prefs", MODE_PRIVATE)
+        if (!manual) {
+            val last = prefs.getLong("last_update_check_ms", 0L)
+            if (System.currentTimeMillis() - last < 24L * 60L * 60L * 1000L) return
+        }
+        prefs.edit().putLong("last_update_check_ms", System.currentTimeMillis()).apply()
         isCheckingUpdate = true
         lastUpdateCheckElapsedMs = SystemClock.elapsedRealtime()
         if (manual) {
             updateStatusMessage = "Memeriksa rilis terbaru di GitHub..."
         }
         lifecycleScope.launch {
-            when (val result = GitHubUpdateManager.checkForUpdate(installedVersion)) {
+            when (val result = GitHubUpdateManager.checkForUpdate(this@MainActivity, installedVersion)) {
                 is UpdateCheckResult.Available -> {
-                    availableUpdate = result.info
-                    updateStatusMessage = "Update v${result.info.latestVersion} tersedia"
-                    if (manual) {
+                    val skipped = prefs.getString("skipped_update_version", "")
+                    if (!manual && skipped == result.info.latestVersion) {
+                        availableUpdate = null
+                        updateStatusMessage = "Versi ${result.info.latestVersion} dilewati"
+                    } else {
+                        availableUpdate = result.info
+                        updateStatusMessage = "Versi ${result.info.latestVersion} tersedia"
                         showUpdateDialog = true
                     }
                 }

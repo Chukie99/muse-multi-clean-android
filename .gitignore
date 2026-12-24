@@ -22,3 +22,12 @@ cloudflare-space/
 # Compiled binaries (distributed via GitHub Releases)
 *.apk
 *.aab
+
+# Backup / VPN / akun (NEVER commit)
+*.mmbak
+*.conf
+*.pem
+*.key
+.env
+.env.*
+accounts.json

@@ -24,6 +24,10 @@ class ProtonActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val webView = WebView(this)
+        // Kill switch memakai pauseTimers global; halaman login Proton harus
+        // tetap jalan. WebView akun tetap onPause + request-nya ditolak
+        // shouldInterceptRequest selama beku, jadi tidak bocor.
+        webView.resumeTimers()
         protonWebView = webView
         webView.webChromeClient = WebChromeClient()
         val root = android.widget.LinearLayout(this).apply {

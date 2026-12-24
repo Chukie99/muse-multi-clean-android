@@ -10,43 +10,53 @@ import java.net.Proxy
 import java.net.URL
 import kotlin.concurrent.thread
 
-/** Checks the public IP/country the account connection appears from. */
+/**
+ * Cek IP/negara publik yang terlihat dari koneksi ini.
+ * Negara terverifikasi disimpan sebagai profil region halaman
+ * (zona waktu + bahasa mengikuti negara IP VPN).
+ */
 object IpChecker {
-    fun check(context: android.content.Context, account: MuseAccount?, onResult: (String) -> Unit) {
-        thread(name = "ip-check") { runCatching {
+    fun check(
+        context: android.content.Context,
+        account: MuseAccount?,
+        timeoutMs: Int = 12000,
+        onResult: (String) -> Unit
+    ) {
+        val appContext = context.applicationContext
+        thread(name = "ip-check") {
             var lastError: Throwable? = null
-            var result: String? = null
-            for (attempt in 1..3) {
-                result = runCatching {
+            val result = runCatching {
                 val proxy = proxyFor(account)
                 val conn = (URL("https://ipapi.co/json/").openConnection(proxy) as HttpURLConnection).apply {
-                    connectTimeout = 12000
-                    readTimeout = 12000
+                    connectTimeout = timeoutMs
+                    readTimeout = timeoutMs
                     setRequestProperty("User-Agent", "MuseMultiClean/1.0")
                 }
                 val body = BufferedReader(InputStreamReader(conn.inputStream)).readText()
                 val json = JSONObject(body)
                 val ip = json.optString("ip", "?")
                 val country = json.optString("country_name", "?")
+                val code = json.optString("country_code", json.optString("country", ""))
                 val city = json.optString("city", "")
-                "IP: $ip\nNegara: $country${if (city.isNotBlank()) " ($city)" else ""}"
-                }.getOrElse { e ->
-                    lastError = e
-                    null
+                val ipTz = json.optString("timezone", "")
+                val profile = RegionProfile.forCountry(code, country, ipTz)
+                val regionLine = if (profile != null) {
+                    RegionStore.save(appContext, profile)
+                    "\nRegion halaman: ${profile.label}"
+                } else {
+                    "\nRegion halaman: belum dikenal untuk negara $country"
                 }
-                if (result != null) break
-                break
-                Thread.sleep(5000)
+                "IP: $ip\nNegara: $country${if (city.isNotBlank()) " ($city)" else ""}$regionLine"
+            }.getOrElse { e ->
+                lastError = e
+                null
             }
             val finalResult = result
                 ?: ("Belum bisa cek IP. VPN belum nyala.\n" +
                     "Tunggu banner VPN CEPAT NYALA hijau di halaman utama, lalu cek lagi. Error: ${lastError?.message}")
-            android.os.Handler(android.os.Looper.getMainLooper()).post { runCatching { onResult(finalResult) } }
-        }.onFailure { e ->
             android.os.Handler(android.os.Looper.getMainLooper()).post {
-                runCatching { onResult("Gagal cek IP: ${e.message}. Tunggu label TOR SIAP hijau, lalu cek lagi.") }
+                runCatching { onResult(finalResult) }
             }
-        }
         }
     }
 

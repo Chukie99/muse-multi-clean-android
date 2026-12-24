@@ -21,10 +21,21 @@ object WgManager {
 
     private var backend: Backend? = null
 
+    /** Dipanggil di main thread tiap tunnel naik/turun (kill switch). */
+    var onStateChanged: ((Boolean) -> Unit)? = null
+
+    private fun notifyState() {
+        val up = isUp
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            onStateChanged?.invoke(up)
+        }
+    }
+
     private val tunnel = object : Tunnel {
         override fun getName(): String = "musemulti"
         override fun onStateChange(newState: Tunnel.State) {
             isUp = newState == Tunnel.State.UP
+            notifyState()
         }
     }
 
@@ -35,9 +46,11 @@ object WgManager {
                 val be = backend ?: GoBackend(context.applicationContext).also { backend = it }
                 be.setState(tunnel, Tunnel.State.UP, config)
                 isUp = true
+                notifyState()
                 "VPN cepat nyala. Sekarang IP lo ikut negara config itu."
             }.getOrElse { e ->
                 isUp = false
+                notifyState()
                 "VPN gagal: ${e.message}. Cek config-nya lengkap atau belum."
             }
             android.os.Handler(android.os.Looper.getMainLooper()).post { onResult(message) }
@@ -49,6 +62,7 @@ object WgManager {
             val message = runCatching {
                 backend?.setState(tunnel, Tunnel.State.DOWN, null)
                 isUp = false
+                notifyState()
                 "VPN cepat mati."
             }.getOrElse { e -> "Gagal matikan VPN: ${e.message}" }
             android.os.Handler(android.os.Looper.getMainLooper()).post { onResult(message) }

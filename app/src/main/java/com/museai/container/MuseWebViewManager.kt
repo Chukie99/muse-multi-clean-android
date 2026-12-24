@@ -1,7 +1,6 @@
 package com.museai.container
 
 import android.annotation.SuppressLint
-import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -23,20 +22,34 @@ import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.museai.container.ui.MuseAccount
 import com.museai.container.ui.MuseUsageQuota
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URLDecoder
+import java.net.HttpURLConnection
+import java.net.URL
+import java.io.InputStream
+import java.lang.ref.WeakReference
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MuseWebViewManager {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -50,6 +63,178 @@ class MuseWebViewManager {
     private val incomingMessageCallbacks = mutableMapOf<String, (String) -> Unit>()
     private val approvalsCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val scheduledTasksCallbacks = mutableMapOf<String, (List<String>) -> Unit>()
+    private val workingCallbacks = mutableMapOf<String, (Boolean) -> Unit>()
+    private class ChunkDownload(val tempFile: File, val out: FileOutputStream, val name: String, val mime: String, val finalName: String, var received: Long = 0)
+    private data class SavedDownload(val uri: Uri?, val actualName: String)
+    private val chunkDownloads = mutableMapOf<String, ChunkDownload>()
+    private val chunkLock = Any()
+    private val blankReloadedUrls = mutableSetOf<String>()
+    private val regionScriptHandlers = mutableMapOf<String, ScriptHandler>()
+    private val popupWebViews = mutableSetOf<WebView>()
+    private val needsReloadOnThaw = mutableSetOf<WebView>()
+
+    /**
+     * Pasang profil region (zona waktu/bahasa negara IP VPN) ke WebView:
+     * document-start script supaya jalan sebelum JS halaman, plus evaluasi
+     * langsung untuk halaman yang sudah termuat. Handler lama dibuang dulu
+     * supaya ganti negara VPN tidak meninggalkan script negara lama.
+     */
+    fun applyRegionScript(webView: WebView, context: Context, key: String) {
+        val profile = RegionStore.current(context) ?: return
+        val js = profile.toJs()
+        runCatching { regionScriptHandlers.remove(key)?.remove() }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            runCatching {
+                regionScriptHandlers[key] = WebViewCompat.addDocumentStartJavaScript(
+                    webView, js, setOf("*")
+                )
+            }
+        }
+        webView.post { runCatching { webView.evaluateJavascript(js, null) } }
+    }
+
+    /** Sesudah Cek IP: terapkan region baru ke semua WebView hangat. */
+    fun applyRegionToAll(context: Context, profileChanged: Boolean) {
+        cachedWebViews.forEach { (id, webView) ->
+            applyRegionScript(webView, context, id)
+            val url = webView.url ?: ""
+            if (!frozen && profileChanged && isTrustedMuseUrl(url)) {
+                // Halaman lama sudah membaca zona/bahasa lama; muat ulang
+                // supaya sesi berikutnya membaca region yang benar.
+                webView.post { runCatching { webView.reload() } }
+            }
+        }
+    }
+
+    /**
+     * KILL SWITCH (v39): VPN/proxy mati -> semua WebView akun dibekukan.
+     * stopLoading + onPause per WebView + pauseTimers global, dan
+     * shouldInterceptRequest menolak semua request http/https selama beku,
+     * jadi polling/SSE latar tidak bisa bocor IP asli. Cair hanya lewat
+     * thawAll() sesudah jalur aman + region terverifikasi (MainActivity).
+     */
+    fun freezeAll(reason: String) {
+        val wasFrozen = frozen
+        frozen = true
+        frozenReason = reason
+        (cachedWebViews.values + popupWebViews).forEach { webView ->
+            runCatching { webView.stopLoading() }
+            runCatching { webView.onPause() }
+            runCatching { webView.pauseTimers() }
+        }
+        if (!wasFrozen) {
+            android.util.Log.i("KillSwitch", "BEKU: $reason (${cachedWebViews.size} akun hangat)")
+        }
+    }
+
+    fun thawAll() {
+        if (!frozen) return
+        frozen = false
+        frozenReason = ""
+        (cachedWebViews.values + popupWebViews).forEach { webView ->
+            runCatching { webView.resumeTimers() }
+            runCatching { webView.onResume() }
+        }
+        // Halaman yang sempat mencoba load saat beku (kena 403 intercept)
+        // dimuat ulang sekarang jalurnya sudah aman.
+        needsReloadOnThaw.forEach { webView -> runCatching { webView.reload() } }
+        needsReloadOnThaw.clear()
+        android.util.Log.i("KillSwitch", "CAIR: jalur aman + region terverifikasi")
+    }
+
+    private fun blockedResponse(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+        if (!frozen) return null
+        val scheme = request?.url?.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        if (request?.isForMainFrame == true && view != null) {
+            needsReloadOnThaw.add(view)
+        }
+        return WebResourceResponse(
+            "text/plain", "utf-8", 403, "Frozen",
+            mapOf("Cache-Control" to "no-store"),
+            ByteArrayInputStream(ByteArray(0))
+        )
+    }
+
+    /** Menu tes: halaman menampilkan zona/bahasa yang dibaca halaman. */
+    fun testRegionPage(context: Context, accountId: String) {
+        val webView = cachedWebViews[accountId]
+        if (webView == null) {
+            toastLong(context.applicationContext, "Buka akunnya dulu, baru tes region")
+            return
+        }
+        val profile = RegionStore.current(context)
+        val target = profile?.label ?: "belum dicek (Cek IP dulu)"
+        val html = """
+            <html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>
+            <body style='font-family:sans-serif;background:#111;color:#fff;padding:24px;font-size:18px;line-height:1.7'>
+            <h2>Tes region halaman</h2>
+            <div>Target: $target</div>
+            <div id='out'>membaca...</div>
+            <script>
+            function render(){
+              var o=Intl.DateTimeFormat().resolvedOptions();
+              document.getElementById('out').innerHTML=
+                'Zona waktu: '+o.timeZone+'<br>'+
+                'Locale: '+o.locale+'<br>'+
+                'Bahasa: '+navigator.language+'<br>'+
+                'Bahasa semua: '+navigator.languages.join(', ')+'<br>'+
+                'Offset menit: '+new Date().getTimezoneOffset()+'<br>'+
+                'Jam lokal halaman: '+new Date().toLocaleString();
+            }
+            render(); setInterval(render,500);
+            </script></body></html>
+        """.trimIndent()
+        applyRegionScript(webView, context, accountId)
+        webView.post {
+            webView.loadDataWithBaseURL("https://muse.ai/", html, "text/html", "utf-8", null)
+        }
+    }
+
+
+    /** Tes simpan dari menu: jalur simpan yang sama dengan unduhan blob. */
+    fun testSaveToDownloads(context: Context) {
+        val appContext = context.applicationContext
+        Thread {
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            val name = "muse-tes-unduhan-$stamp.png"
+            toastLong(appContext, "Menyimpan $name...")
+            runCatching {
+                // PNG 1x1
+                val bytes = Base64.decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+                    Base64.DEFAULT
+                )
+                val saved = saveBytesToDownloads(appContext, name, "image/png", bytes)
+                showSaved(appContext, saved, "image/png")
+            }.onFailure { err ->
+                toastLong(appContext, "Gagal menyimpan $name: ${err.localizedMessage ?: "sebab tidak diketahui"}")
+            }
+        }.start()
+    }
+
+    /** Tes unduh https asli: jalur yang sama dengan tombol simpan hasil generate. */
+    fun testHttpsDownload(context: Context, profileId: String) {
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val name = "muse-tes-https-$stamp.png"
+        toastLong(context.applicationContext, "Menyimpan $name...")
+        downloadHttpsAsync(
+            context.applicationContext, profileId,
+            "https://www.google.com/images/branding/googlelogo/1x/googlelogo_color_272x92dp.png",
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
+            "https://muse.ai/", name, "image/png"
+        )
+    }
+
+    private fun toastLong(appContext: Context, message: String) {
+        mainHandler.post { Toast.makeText(appContext, message, Toast.LENGTH_LONG).show() }
+    }
+
+    // Sukses WAJIB terlihat: toast nama file + notifikasi dengan tombol Buka.
+    private fun showSaved(appContext: Context, saved: SavedDownload, mimeType: String) {
+        toastLong(appContext, "Tersimpan di Download: ${saved.actualName}")
+        MuseNotificationHelper.showDownloadSaved(appContext, saved.actualName, saved.uri, mimeType)
+    }
 
     fun setAccountEventCallbacks(
         accountId: String,
@@ -57,13 +242,15 @@ class MuseWebViewManager {
         onSessionStatus: (vmState: String?, vmName: String?, expired: Boolean) -> Unit,
         onIncomingMessage: (String) -> Unit,
         onApprovalsUpdated: (Int) -> Unit,
-        onScheduledTasksUpdated: (List<String>) -> Unit
+        onScheduledTasksUpdated: (List<String>) -> Unit,
+        onWorkingChanged: (Boolean) -> Unit = {}
     ) {
         identityCallbacks[accountId] = onIdentityDetected
         sessionStatusCallbacks[accountId] = onSessionStatus
         incomingMessageCallbacks[accountId] = onIncomingMessage
         approvalsCallbacks[accountId] = onApprovalsUpdated
         scheduledTasksCallbacks[accountId] = onScheduledTasksUpdated
+        workingCallbacks[accountId] = onWorkingChanged
     }
 
     fun triggerWebAction(accountId: String, testId: String): Boolean {
@@ -120,27 +307,44 @@ class MuseWebViewManager {
         rendererGoneCallbacks[account.id] = onRendererGone
 
         cachedWebViews[account.id]?.let { existing ->
+            val curUrl = existing.url
+            val stuck = !forBackground && existing.progress == 0 &&
+                !curUrl.isNullOrBlank() && curUrl != "about:blank" && !curUrl.startsWith("data:")
+            if (stuck) {
+                // WebView cache macet 0% (renderer mati diam): buang dan buat
+                // segar. Cookie/login aman, tersimpan di profile, bukan di view.
+                destroyWebView(account.id, clearCache = false)
+            } else {
             if (!forBackground) {
                 (existing.parent as? ViewGroup)?.removeView(existing)
                 setWebViewFocusability(existing, allowFocus = true)
             } else {
                 setWebViewFocusability(existing, allowFocus = false)
             }
+            applyRegionScript(existing, context, account.id)
             existing.post {
-                existing.resumeTimers()
-                existing.onResume()
+                if (frozen) {
+                    existing.stopLoading()
+                    existing.onPause()
+                    existing.pauseTimers()
+                } else {
+                    existing.resumeTimers()
+                    existing.onResume()
+                }
                 if (!forBackground) {
                     setAccountBackgroundState(account.id, inBackground = false)
                 }
                 existing.requestLayout()
                 existing.invalidate()
-                if (existing.url.isNullOrBlank() || existing.url == "about:blank") {
-                    existing.loadUrl(getSavedOrDefaultUrl(context, account))
-                } else if (!forBackground) {
+                // Load HANYA dari satu tempat (factory layar chat / prepare
+                // background). Di sini tidak loadUrl lagi: load ganda +
+                // stopLoading balapan bikin progress diam 0%.
+                if (!forBackground && existing.progress == 100) {
                     existing.evaluateJavascript("window.__museSyncUsageNow && window.__museSyncUsageNow(false)", null)
                 }
             }
             return existing
+            }
         }
 
         evictOldestWarmIfNeeded(exceptId = account.id)
@@ -186,14 +390,28 @@ class MuseWebViewManager {
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 javaScriptCanOpenWindowsAutomatically = true
+                setSupportMultipleWindows(true)
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
             }
 
-            addJavascriptInterface(MuseUsageBridge(context.applicationContext, account.id) { cachedWebViews[account.id]?.url }, "MuseContainerBridge")
+            // Bridge terikat permanen ke WebView pemilik akun ini. Jangan
+            // cari lewat cache/URL aktif: saat pratinjau media, URL cache bisa
+            // kosong dan unduhan blob ikut tertolak.
+            addJavascriptInterface(
+                MuseUsageBridge(context.applicationContext, account.id, WeakReference(this)),
+                "MuseContainerBridge"
+            )
+
+            applyRegionScript(this, context, account.id)
 
             webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? = blockedResponse(view, request)
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -209,12 +427,41 @@ class MuseWebViewManager {
                     return true
                 }
 
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    lastWebError = ""
+                    lastLoadUrl = url ?: ""
+                    // Cadangan document-start: pasang region sedini mungkin.
+                    if (view != null) applyRegionScript(view, context, account.id)
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    progressCallbacks[account.id]?.invoke(100)
+                    if (view != null) applyRegionScript(view, context, account.id)
+                    // Hook blob dipasang apa pun host-nya (pratinjau media).
+                    view?.evaluateJavascript(BLOB_DOWNLOAD_HOOK_JS, null)
                     if (view != null && url != null && isTrustedMuseUrl(url)) {
                         saveLastMuseUrl(context, account.id, url)
                         view.evaluateJavascript(APP_STYLE_JS, null)
-                        view.evaluateJavascript(USAGE_OBSERVER_JS, null)
+                        // Observer berat ditunda supaya load awal ringan dan tidak blank/lag
+                        view.postDelayed({
+                            if (cachedWebViews[account.id] === view) {
+                                view.evaluateJavascript(USAGE_OBSERVER_JS, null)
+                            }
+                        }, 2500)
+                        // Penjaga blank: halaman selesai tapi isi kosong -> muat ulang sekali
+                        view.postDelayed({
+                            if (cachedWebViews[account.id] !== view) return@postDelayed
+                            view.evaluateJavascript(
+                                "(document.body && document.body.innerText ? document.body.innerText.trim().length : 0)"
+                            ) { result ->
+                                val len = result?.trim()?.toIntOrNull() ?: -1
+                                if (len == 0 && blankReloadedUrls.add(url)) {
+                                    view.reload()
+                                }
+                            }
+                        }, 5000)
                     }
                 }
 
@@ -226,6 +473,7 @@ class MuseWebViewManager {
                     super.onReceivedError(view, request, error)
                     if (view == null || request?.isForMainFrame != true) return
                     val desc = error?.description?.toString() ?: "koneksi gagal"
+                    lastWebError = desc + " (kode " + (error?.errorCode ?: 0) + ")" 
                     val html = "<html><body style='font-family:sans-serif;background:#fff;color:#111;padding:32px'>" +
                         "<h2>Halaman gagal dimuat</h2><p>" + desc + "</p>" +
                         "<p>Kalau pakai VPN, tunggu banner VPN CEPAT NYALA hijau dulu, lalu coba lagi.</p>" +
@@ -261,11 +509,71 @@ class MuseWebViewManager {
             }
 
             webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
+                    val msg = consoleMessage?.message() ?: return true
+                    if (consoleMessage.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
+                        lastConsoleError = msg.take(300)
+                    }
+                    return true
+                }
+
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     progressCallbacks[account.id]?.invoke(newProgress)
                 }
 
+                override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
+                    // Tombol simpan/pratinjau hasil generate sering membuka tab baru:
+                    // tangkap URL-nya dan unduh, jangan biarkan tab hilang.
+                    val ctx = view?.context ?: return false
+                    val popup = WebView(ctx)
+                    popupWebViews.add(popup)
+                    if (frozen) { popup.onPause(); popup.pauseTimers() }
+                    popup.settings.javaScriptEnabled = true
+                    popup.settings.domStorageEnabled = true
+                    configureIsolatedProfile(popup, account.id)
+                    // Tab/pratinjau media adalah WebView anak akun yang sama.
+                    // Bridge-nya terikat ke popup ini sendiri, jadi tombol
+                    // Simpan di pratinjau tetap bisa mengirim blob/data
+                    // walaupun WebView utama sedang tidak aktif/URL kosong.
+                    popup.addJavascriptInterface(
+                        MuseUsageBridge(ctx.applicationContext, account.id, WeakReference(popup)),
+                        "MuseContainerBridge"
+                    )
+                    applyRegionScript(popup, ctx, account.id + "-popup")
+                    popup.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                        enqueueDownload(ctx, popup, account.id, url, userAgent, contentDisposition, mimetype)
+                    }
+                    popup.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? = blockedResponse(view, request)
+
+                        override fun onPageFinished(v: WebView?, u: String?) {
+                            super.onPageFinished(v, u)
+                            if (v != null) applyRegionScript(v, ctx, account.id + "-popup")
+                            v?.evaluateJavascript(BLOB_DOWNLOAD_HOOK_JS, null)
+                        }
+                        override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
+                            val u = request?.url?.toString() ?: return false
+                            val lower = u.lowercase()
+                            val media = listOf(".mp4", ".mov", ".webm", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp3", ".wav")
+                                .any { lower.contains(it) }
+                            if (media || lower.startsWith("blob:") || lower.startsWith("data:")) {
+                                enqueueDownload(ctx, popup, account.id, u, popup.settings.userAgentString ?: "", "", "")
+                                return true
+                            }
+                            return false
+                        }
+                    }
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    transport.webView = popup
+                    resultMsg.sendToTarget()
+                    return true
+                }
+
                 override fun onCloseWindow(window: WebView?) {
+                    if (window != null) popupWebViews.remove(window)
                     returnToMuseChat(context, account.id, account.targetUrl, showToast = true)
                 }
 
@@ -295,6 +603,11 @@ class MuseWebViewManager {
         }
 
         cachedWebViews[account.id] = webView
+        if (frozen) {
+            runCatching { webView.stopLoading() }
+            runCatching { webView.onPause() }
+            runCatching { webView.pauseTimers() }
+        }
         return webView
     }
 
@@ -325,6 +638,14 @@ class MuseWebViewManager {
         contentDisposition: String,
         mimeType: String
     ) {
+        if (frozen) {
+            Toast.makeText(
+                context,
+                "Akun dibekukan: VPN/proxy mati, unduhan ditahan biar IP asli tidak bocor.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         val uri = Uri.parse(url)
         val scheme = uri.scheme?.lowercase()
 
@@ -334,7 +655,10 @@ class MuseWebViewManager {
                 webView = webView,
                 blobUrl = url,
                 contentDisposition = contentDisposition,
-                mimeType = mimeType
+                mimeType = mimeType,
+                suggestedFileName = runCatching {
+                    URLUtil.guessFileName(url, contentDisposition, mimeType)
+                }.getOrDefault("")
             )
             return
         }
@@ -353,45 +677,109 @@ class MuseWebViewManager {
         if (scheme != "https" && scheme != "http") {
             Toast.makeText(
                 context,
-                "Unduhan skema $scheme belum didukung langsung.",
-                Toast.LENGTH_SHORT
+                "Gagal menyimpan: skema $scheme belum didukung langsung.",
+                Toast.LENGTH_LONG
             ).show()
             return
         }
 
-        runCatching {
-            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-            val cookie = if (isMultiProfileSupported) {
-                runCatching { ProfileStore.getInstance().getProfile(profileId) }
-                    .getOrNull()
-                    ?.cookieManager
-                    ?.getCookie(url)
-            } else {
-                CookieManager.getInstance().getCookie(url)
-            }
+        val fileName = resolveSafeDownloadFileName(URLUtil.guessFileName(url, contentDisposition, mimeType), mimeType)
+        toastLong(context.applicationContext, "Menyimpan $fileName...")
+        downloadHttpsAsync(context.applicationContext, profileId, url, userAgent, webView.url, fileName, mimeType)
+    }
 
-            val request = DownloadManager.Request(uri).apply {
-                setMimeType(mimeType)
-                if (!cookie.isNullOrBlank()) {
-                    addRequestHeader("Cookie", cookie)
+    // Unduhan https diambil aplikasi sendiri dengan cookie sesi WebView + UA sama.
+    // DownloadManager buta gagal diam-diam ("gagal mengunduh") pada URL CDN bertanda
+    // tangan/butuh cookie; di sini sebab persisnya (kode HTTP) ditampilkan.
+    private fun downloadHttpsAsync(
+        appContext: Context, profileId: String, startUrl: String,
+        userAgent: String, referer: String?, fileName: String, mimeType: String
+    ) {
+        Thread {
+            var current = startUrl
+            try {
+                var hops = 0
+                while (true) {
+                    val conn = URL(current).openConnection() as HttpURLConnection
+                    conn.instanceFollowRedirects = false
+                    conn.connectTimeout = 30000
+                    conn.readTimeout = 120000
+                    if (userAgent.isNotBlank()) conn.setRequestProperty("User-Agent", userAgent)
+                    if (!referer.isNullOrBlank()) conn.setRequestProperty("Referer", referer)
+                    val cookie = if (isMultiProfileSupported) {
+                        runCatching { ProfileStore.getInstance().getProfile(profileId) }
+                            .getOrNull()?.cookieManager?.getCookie(current)
+                    } else CookieManager.getInstance().getCookie(current)
+                    if (!cookie.isNullOrBlank()) conn.setRequestProperty("Cookie", cookie)
+                    val code = conn.responseCode
+                    if (code in 301..308) {
+                        val loc = conn.getHeaderField("Location")
+                        conn.disconnect()
+                        if (loc.isNullOrBlank() || ++hops > 8) error("Redirect unduhan buntu (HTTP $code)")
+                        current = URL(URL(current), loc).toString()
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        val host = runCatching { URL(current).host }.getOrDefault("")
+                        conn.disconnect()
+                        error("HTTP $code dari $host")
+                    }
+                    val serverMime = conn.contentType?.substringBefore(';')?.trim().orEmpty()
+                    val finalMime = mimeType.ifBlank { serverMime }.ifBlank { "application/octet-stream" }
+                    val cdName = conn.getHeaderField("Content-Disposition")
+                        ?.let { URLUtil.guessFileName(current, it, finalMime) }
+                    val finalName = if (!cdName.isNullOrBlank() && cdName.contains('.'))
+                        resolveSafeDownloadFileName(cdName, finalMime) else fileName
+                    conn.inputStream.use { input ->
+                        val saved = saveStreamToDownloads(appContext, finalName, finalMime, input)
+                        showSaved(appContext, saved, finalMime)
+                    }
+                    conn.disconnect()
+                    break
                 }
-                if (userAgent.isNotBlank()) {
-                    addRequestHeader("User-Agent", userAgent)
-                }
-                setTitle(fileName)
-                setDescription("Mengunduh dari Muse AI")
-                setNotificationVisibility(
-                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                )
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+            } catch (err: Throwable) {
+                toastLong(appContext, "Gagal menyimpan $fileName: ${err.localizedMessage ?: err.javaClass.simpleName}")
             }
+        }.start()
+    }
 
-            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            manager.enqueue(request)
-            Toast.makeText(context, "Mengunduh $fileName", Toast.LENGTH_SHORT).show()
-        }.onFailure {
-            Toast.makeText(context, "Gagal memulai unduhan", Toast.LENGTH_SHORT).show()
+    private fun saveStreamToDownloads(
+        appContext: Context, fileName: String, mimeType: String, input: InputStream
+    ): SavedDownload {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = appContext.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Tidak bisa membuat file di folder Download")
+            try {
+                resolver.openOutputStream(itemUri)?.use { out -> input.copyTo(out, 64 * 1024); out.flush() }
+                    ?: error("Gagal membuka aliran tulis file")
+                values.clear(); values.put(MediaStore.Downloads.IS_PENDING, 0)
+                check(resolver.update(itemUri, values, null, null) > 0) { "File tidak bisa ditampilkan di Download" }
+                return SavedDownload(itemUri, queryDisplayName(appContext, itemUri) ?: fileName)
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(itemUri, null, null) }; throw t
+            }
         }
+        @Suppress("DEPRECATION")
+        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            ?.takeIf { it.exists() || it.mkdirs() }
+            ?: appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: appContext.filesDir
+        var target = File(dir, fileName); var suffix = 1
+        while (target.exists()) {
+            val stem = fileName.substringBeforeLast('.', fileName)
+            val ext = fileName.substringAfterLast('.', "")
+            target = File(dir, if (ext.isNotEmpty() && fileName.contains('.')) "${stem}_$suffix.$ext" else "${stem}_$suffix")
+            suffix++
+        }
+        FileOutputStream(target).use { out -> input.copyTo(out, 64 * 1024); out.flush() }
+        runCatching { MediaScannerConnection.scanFile(appContext, arrayOf(target.absolutePath), arrayOf(mimeType), null) }
+        return SavedDownload(fileProviderUri(appContext, target), target.name)
     }
 
     private fun fetchBlobDownload(
@@ -399,17 +787,22 @@ class MuseWebViewManager {
         webView: WebView,
         blobUrl: String,
         contentDisposition: String,
-        mimeType: String
+        mimeType: String,
+        suggestedFileName: String = ""
     ) {
-        Toast.makeText(context, "Menyiapkan unduhan...", Toast.LENGTH_SHORT).show()
-        val guessed = runCatching {
-            URLUtil.guessFileName(blobUrl, contentDisposition, mimeType)
-        }.getOrDefault("")
+        val guessed = suggestedFileName.ifBlank {
+            runCatching {
+                URLUtil.guessFileName(blobUrl, contentDisposition, mimeType)
+            }.getOrDefault("")
+        }
+        val provisionalName = resolveSafeDownloadFileName(guessed, mimeType)
+        Toast.makeText(context, "Menyimpan $provisionalName...", Toast.LENGTH_LONG).show()
         val qUrl = JSONObject.quote(blobUrl)
         val qName = JSONObject.quote(guessed)
         val qMime = JSONObject.quote(mimeType)
         val script = """
             (async function() {
+              var dlId = '';
               try {
                 var targetUrl = $qUrl;
                 var cachedEntry = window.__museBlobCache && window.__museBlobCache[targetUrl];
@@ -421,25 +814,24 @@ class MuseWebViewManager {
                 }
                 var preferredName = (window.__museBlobNames && window.__museBlobNames[targetUrl]) || $qName || '';
                 var resolvedMime = (blob && blob.type) || $qMime || 'application/octet-stream';
-                var reader = new FileReader();
-                reader.onloadend = function() {
-                  if (window.MuseContainerBridge && window.MuseContainerBridge.onBlobDownloadData) {
-                    window.MuseContainerBridge.onBlobDownloadData(
-                      String(reader.result || ''),
-                      String(preferredName || ''),
-                      String(resolvedMime || '')
-                    );
+                var bridge = window.MuseContainerBridge;
+                if (!bridge || !bridge.onBlobChunkStart) throw new Error('Jembatan unduhan tidak tersedia');
+                dlId = 'dl' + Date.now() + Math.floor(Math.random()*100000);
+                bridge.onBlobChunkStart(dlId, String(preferredName || ''), String(resolvedMime || ''), blob.size);
+                var CHUNK = 512 * 1024;
+                for (var off = 0; off < blob.size; off += CHUNK) {
+                  var buf = new Uint8Array(await blob.slice(off, Math.min(off + CHUNK, blob.size)).arrayBuffer());
+                  var bin = '';
+                  for (var i = 0; i < buf.length; i += 32768) {
+                    bin += String.fromCharCode.apply(null, buf.subarray(i, Math.min(i + 32768, buf.length)));
                   }
-                };
-                reader.onerror = function() {
-                  if (window.MuseContainerBridge && window.MuseContainerBridge.onBlobDownloadFailed) {
-                    window.MuseContainerBridge.onBlobDownloadFailed('Gagal membaca data file');
-                  }
-                };
-                reader.readAsDataURL(blob);
-              } catch (e) {
+                  bridge.onBlobChunk(dlId, btoa(bin));
+                  await new Promise(function(r){ setTimeout(r, 0); });
+                }
+                bridge.onBlobChunkDone(dlId);
+            } catch (e) {
                 if (window.MuseContainerBridge && window.MuseContainerBridge.onBlobDownloadFailed) {
-                  window.MuseContainerBridge.onBlobDownloadFailed(String((e && e.message) || e || 'error'));
+                  window.MuseContainerBridge.onBlobDownloadFailed(dlId + '|' + String((e && e.message) || e || 'error'));
                 }
               }
             })();
@@ -474,15 +866,12 @@ class MuseWebViewManager {
                 require(bytes.isNotEmpty()) { "File kosong" }
 
                 val finalName = resolveSafeDownloadFileName(suggestedFileName, mimeType)
-                saveBytesToDownloads(appContext, finalName, mimeType, bytes)
-                mainHandler.post {
-                    Toast.makeText(appContext, "Tersimpan di Download: $finalName", Toast.LENGTH_LONG).show()
-                }
+                toastLong(appContext, "Menyimpan $finalName...")
+                val saved = saveBytesToDownloads(appContext, finalName, mimeType, bytes)
+                showSaved(appContext, saved, mimeType)
             }.onFailure { err ->
-                mainHandler.post {
-                    val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Gagal menyimpan unduhan"
-                    Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
-                }
+                val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "sebab tidak diketahui"
+                toastLong(appContext, "Gagal menyimpan: $msg")
             }
         }.start()
     }
@@ -508,13 +897,17 @@ class MuseWebViewManager {
                 else -> null
             }
 
+        val stem = cleaned.substringBeforeLast('.', cleaned)
         val isGeneric = cleaned.isBlank() ||
-            cleaned.equals("downloadfile.bin", ignoreCase = true) ||
-            cleaned.equals("downloadfile", ignoreCase = true) ||
-            cleaned.matches(Regex("^[0-9a-f]{8}-[0-9a-f-]{20,}(\\.bin)?$", RegexOption.IGNORE_CASE))
+            stem.equals("downloadfile", ignoreCase = true) ||
+            stem.equals("download", ignoreCase = true) ||
+            stem.equals("file", ignoreCase = true) ||
+            stem.equals("blob", ignoreCase = true) ||
+            stem.matches(Regex("^[0-9a-f]{8}-[0-9a-f-]{20,}$", RegexOption.IGNORE_CASE))
 
         val baseName = if (isGeneric) {
-            "muse_file_${System.currentTimeMillis()}"
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            "muse-$stamp"
         } else {
             cleaned
         }
@@ -528,12 +921,76 @@ class MuseWebViewManager {
         return baseName
     }
 
+    private fun abortChunkDownload(appContext: Context, dlId: String, message: String) {
+        val dl = synchronized(chunkLock) { chunkDownloads.remove(dlId) }
+        runCatching { dl?.out?.close() }
+        runCatching { dl?.tempFile?.delete() }
+        toastLong(appContext, message)
+    }
+
+    private fun saveFileToDownloads(appContext: Context, fileName: String, mimeType: String, source: File): SavedDownload {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = appContext.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Tidak bisa membuat file di folder Download")
+            try {
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    source.inputStream().use { it.copyTo(out, 64 * 1024) }
+                    out.flush()
+                } ?: error("Gagal membuka aliran tulis file")
+                values.clear(); values.put(MediaStore.Downloads.IS_PENDING, 0)
+                val updated = resolver.update(itemUri, values, null, null)
+                check(updated > 0) { "File tersimpan tapi tidak bisa ditampilkan di Download" }
+                return SavedDownload(itemUri, queryDisplayName(appContext, itemUri) ?: fileName)
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(itemUri, null, null) }
+                throw t
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                ?.takeIf { it.exists() || it.mkdirs() }
+                ?: appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: appContext.filesDir
+            var target = File(dir, fileName); var suffix = 1
+            while (target.exists()) {
+                val stem = fileName.substringBeforeLast('.', fileName)
+                val ext = fileName.substringAfterLast('.', "")
+                target = File(dir, if (ext.isNotEmpty() && fileName.contains('.')) "${stem}_$suffix.$ext" else "${stem}_$suffix")
+                suffix++
+            }
+            source.inputStream().use { input -> FileOutputStream(target).use { input.copyTo(it, 64 * 1024) } }
+            runCatching { MediaScannerConnection.scanFile(appContext, arrayOf(target.absolutePath), arrayOf(mimeType), null) }
+            return SavedDownload(fileProviderUri(appContext, target), target.name)
+        }
+    }
+
+    private fun queryDisplayName(appContext: Context, uri: Uri): String? =
+        runCatching {
+            appContext.contentResolver.query(
+                uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0)?.takeIf { it.isNotBlank() } else null
+            }
+        }.getOrNull()
+
+    private fun fileProviderUri(appContext: Context, file: File): Uri? =
+        runCatching {
+            FileProvider.getUriForFile(appContext, appContext.packageName + ".fileprovider", file)
+        }.getOrNull()
+
     private fun saveBytesToDownloads(
         appContext: Context,
         fileName: String,
         mimeType: String,
         bytes: ByteArray
-    ) {
+    ): SavedDownload {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = appContext.contentResolver
             val values = ContentValues().apply {
@@ -551,7 +1008,9 @@ class MuseWebViewManager {
                 } ?: error("Gagal membuka aliran tulis file")
                 values.clear()
                 values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(itemUri, values, null, null)
+                val updated = resolver.update(itemUri, values, null, null)
+                check(updated > 0) { "File tersimpan tapi tidak bisa ditampilkan di Download" }
+                return SavedDownload(itemUri, queryDisplayName(appContext, itemUri) ?: fileName)
             } catch (t: Throwable) {
                 runCatching { resolver.delete(itemUri, null, null) }
                 throw t
@@ -577,6 +1036,7 @@ class MuseWebViewManager {
             runCatching {
                 MediaScannerConnection.scanFile(appContext, arrayOf(target.absolutePath), arrayOf(mimeType), null)
             }
+            return SavedDownload(fileProviderUri(appContext, target), target.name)
         }
     }
 
@@ -597,6 +1057,7 @@ class MuseWebViewManager {
     }
 
     fun nudgeWarmWebViews(accountIds: Set<String>) {
+        if (frozen) return
         accountIds.forEach { id ->
             val webView = cachedWebViews[id] ?: return@forEach
             runCatching {
@@ -617,6 +1078,7 @@ class MuseWebViewManager {
     }
 
     fun resumeAllWarmWebViews() {
+        if (frozen) return
         cachedWebViews.values.forEach { webView ->
             runCatching {
                 webView.resumeTimers()
@@ -654,9 +1116,15 @@ class MuseWebViewManager {
                 )
             }
             webView.visibility = View.VISIBLE
-            webView.resumeTimers()
-            webView.onResume()
-            nudgeWebViewPaint(webView)
+            if (frozen) {
+                webView.stopLoading()
+                webView.onPause()
+                webView.pauseTimers()
+            } else {
+                webView.resumeTimers()
+                webView.onResume()
+                nudgeWebViewPaint(webView)
+            }
             setAccountBackgroundState(accountId, inBackground = true)
         }
     }
@@ -690,6 +1158,7 @@ class MuseWebViewManager {
     }
 
     private fun nudgeWebViewPaint(webView: WebView) {
+        if (frozen) return
         webView.resumeTimers()
         webView.onResume()
         webView.post {
@@ -821,13 +1290,24 @@ class MuseWebViewManager {
     private inner class MuseUsageBridge(
         private val appContext: Context,
         private val accountId: String,
-        private val currentUrl: () -> String?
+        private val ownerWebViewRef: WeakReference<WebView>
     ) {
-        // CLEAN BUILD: bridge only answers pages on muse.ai itself.
+        private fun ownerWebView(): WebView? = ownerWebViewRef.get()
+
+        // CLEAN BUILD: data akun/usage hanya dijawab untuk halaman muse.ai.
+        // URL dibaca dari WebView pemilik bridge ini, bukan cache akun.
         private fun trusted(): Boolean {
-            val host = runCatching { Uri.parse(currentUrl() ?: "").host?.lowercase() }.getOrNull()
+            val currentUrl = ownerWebView()?.url
+            val host = runCatching { Uri.parse(currentUrl ?: "").host?.lowercase() }.getOrNull()
             return host == "muse.ai" || (host?.endsWith(".muse.ai") == true)
         }
+
+        // Unduhan TIDAK disyaratkan halaman aktif, host terisi, atau host
+        // muse.ai. Bridge hanya dipasang pada WebView akun ini dan popup
+        // pratinjau/tab media anaknya; kepemilikan WebView itulah batasnya.
+        // Saat pratinjau media dibuka, URL WebView utama/cache bisa kosong
+        // (toast v35: host kosong), padahal tombol Simpan sah dari akun ini.
+        // Karena itu blob/data/chunk dari bridge pemilik diterima langsung.
         @JavascriptInterface
         fun onUrlChanged(url: String) {
             if (!trusted()) return
@@ -842,7 +1322,6 @@ class MuseWebViewManager {
 
         @JavascriptInterface
         fun onBlobDownloadData(dataUrl: String, suggestedFileName: String, mimeType: String) {
-            if (!trusted()) return
             saveDataUrlAsync(
                 appContext = appContext,
                 dataUrl = dataUrl,
@@ -852,10 +1331,100 @@ class MuseWebViewManager {
         }
 
         @JavascriptInterface
-        fun onBlobDownloadFailed(reason: String) {
-            mainHandler.post {
-                Toast.makeText(appContext, "Gagal mengunduh file dari Muse", Toast.LENGTH_SHORT).show()
+        fun onBlobChunkStart(dlId: String, suggestedFileName: String, mimeType: String, totalBytes: Long) {
+            val mime = mimeType.ifBlank { "application/octet-stream" }
+            val finalName = resolveSafeDownloadFileName(suggestedFileName, mime)
+            if (totalBytes <= 0) {
+                toastLong(appContext, "Gagal menyimpan $finalName: file kosong")
+                return
             }
+            synchronized(chunkLock) {
+                runCatching {
+                    val temp = File.createTempFile("muse_dl_", ".part", appContext.cacheDir)
+                    chunkDownloads[dlId] = ChunkDownload(temp, FileOutputStream(temp), suggestedFileName, mime, finalName)
+                }.onFailure { err ->
+                    toastLong(appContext, "Gagal menyimpan $finalName: ${err.localizedMessage ?: "tidak bisa mulai"}")
+                }.onSuccess {
+                    toastLong(appContext, "Menyimpan $finalName...")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onBlobChunk(dlId: String, base64Chunk: String) {
+            // Sesi dlId bukti start diterima; host tidak dicek ulang di tengah jalan.
+            synchronized(chunkLock) {
+                val dl = chunkDownloads[dlId] ?: return
+                runCatching {
+                    val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+                    dl.out.write(bytes)
+                    dl.received += bytes.size
+                }.onFailure { err -> abortChunkDownload(appContext, dlId, "Gagal menyimpan ${dl.finalName}: ${err.localizedMessage ?: "gagal menulis file"}") }
+            }
+        }
+
+        @JavascriptInterface
+        fun onBlobChunkDone(dlId: String) {
+            val dl = synchronized(chunkLock) { chunkDownloads.remove(dlId) }
+            if (dl == null) {
+                toastLong(appContext, "Gagal menyimpan: sesi unduhan hilang, coba simpan lagi")
+                return
+            }
+            Thread {
+                runCatching {
+                    dl.out.flush(); dl.out.close()
+                    require(dl.received > 0) { "file kosong" }
+                    val mime = dl.mime.ifBlank { "application/octet-stream" }
+                    val saved = saveFileToDownloads(appContext, dl.finalName, mime, dl.tempFile)
+                    showSaved(appContext, saved, mime)
+                }.onFailure { err ->
+                    toastLong(
+                        appContext,
+                        "Gagal menyimpan ${dl.finalName}: ${err.localizedMessage ?: "sebab tidak diketahui"}"
+                    )
+                }
+                runCatching { dl.tempFile.delete() }
+            }.start()
+        }
+
+        @JavascriptInterface
+        fun onBlobUrl(blobUrl: String, suggestedFileName: String) {
+            // Ambil blob dari WebView pemilik bridge (utama atau popup
+            // pratinjau), bukan WebView cache yang mungkin URL-nya kosong.
+            // Cache hanya cadangan bila pemilik sudah terlepas.
+            val wv = ownerWebView() ?: cachedWebViews[accountId]
+            if (wv == null) {
+                toastLong(appContext, "Gagal menyimpan: jendela akun sudah tertutup, buka akunnya lalu coba lagi")
+                return
+            }
+            mainHandler.post {
+                // Nama asli dari halaman diteruskan; mime dibaca dari blob-nya,
+                // tidak lagi dipaksa video/mp4.
+                fetchBlobDownload(
+                    context = appContext,
+                    webView = wv,
+                    blobUrl = blobUrl,
+                    contentDisposition = "",
+                    mimeType = "",
+                    suggestedFileName = suggestedFileName
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun onBlobDownloadFailed(reason: String) {
+            val dlId = reason.substringBefore('|', "")
+            val cause = reason.substringAfter('|', reason).ifBlank { "sebab tidak diketahui" }
+            if (dlId.isNotBlank()) {
+                val dl = synchronized(chunkLock) { chunkDownloads.remove(dlId) }
+                if (dl != null) {
+                    runCatching { dl.out.close() }
+                    runCatching { dl.tempFile.delete() }
+                    toastLong(appContext, "Gagal menyimpan ${dl.finalName}: $cause")
+                    return
+                }
+            }
+            toastLong(appContext, "Gagal menyimpan file dari Muse: $cause")
         }
         @JavascriptInterface
         fun onUsageParsed(jsonPayload: String, isManual: Boolean) {
@@ -920,6 +1489,12 @@ class MuseWebViewManager {
         }
 
         @JavascriptInterface
+        fun onWorkingChanged(working: Boolean) {
+            if (!trusted()) return
+            postToWebView { workingCallbacks[accountId]?.invoke(working) }
+        }
+
+        @JavascriptInterface
         fun onApprovalsUpdated(count: Int) {
             if (!trusted()) return
             postToWebView { approvalsCallbacks[accountId]?.invoke(count.coerceAtLeast(0)) }
@@ -946,7 +1521,14 @@ class MuseWebViewManager {
     }
 
     companion object {
-        private const val MAX_WARM_WEBVIEWS = 6
+        /** Kill switch: true = semua WebView akun beku, request latar ditolak. */
+        var frozen: Boolean by mutableStateOf(false)
+        var frozenReason: String by mutableStateOf("")
+        @Volatile var lastWebError: String = ""
+        @Volatile var lastConsoleError: String = ""
+        @Volatile var lastLoadUrl: String = ""
+
+        private const val MAX_WARM_WEBVIEWS = 3
         private const val PREFS_LAST_URLS = "muse_last_urls"
 
         internal fun isTrustedMuseUrl(url: String): Boolean {
@@ -987,21 +1569,94 @@ class MuseWebViewManager {
         }
         // Restyle muse.ai web chat to feel like the official app:
         // hide web chrome/sidebar, app-like background, rounded composer.
+        // Mode aman v31: HANYA sembunyikan sidebar + link toko.
+        // header/nav/main/form/button TIDAK disentuh lagi: aturan agresif
+        // v26+ (header,nav display:none, main/form/button global) dicurigai
+        // bikin halaman tampak blank di HP user.
         private val APP_STYLE_JS = """
             (function(){
               if (document.getElementById('muse-app-style')) return;
               var st = document.createElement('style');
               st.id = 'muse-app-style';
               st.textContent = [
-                'aside, nav[aria-label*="sidebar" i], [data-testid*="sidebar" i] { display:none !important; }',
-                'body { font-family: system-ui, Roboto, sans-serif !important; }',
-                'main { max-width: 100% !important; margin: 0 auto !important; }',
-                'form { border-radius: 24px !important; }',
-                'textarea, [contenteditable="true"] { border-radius: 20px !important; font-size: 16px !important; }',
-                'button { border-radius: 999px !important; }',
-                '::-webkit-scrollbar { width: 0 !important; height: 0 !important; }'
+                'aside, [data-testid*="sidebar" i] { display:none !important; }',
+                'a[href*="play.google"], a[href*="apps.apple"] { display:none !important; }'
               ].join('\n');
               document.head.appendChild(st);
+            })();
+        """.trimIndent()
+
+        // Hook unduhan blob TANPA syarat hostname: pratinjau media bisa
+        // ber-host CDN/blob/kosong. Dipasang di WebView akun + popup anaknya;
+        // bridge pemiliknya yang menerima, bukan halaman aktif/cache.
+        private val BLOB_DOWNLOAD_HOOK_JS = """
+            (function() {
+              if (window.__museBlobHookInstalled) return;
+              window.__museBlobHookInstalled = true;
+              window.__museBlobCache = window.__museBlobCache || {};
+              window.__museBlobNames = window.__museBlobNames || {};
+              try {
+                var origCreateObjUrl = URL.createObjectURL.bind(URL);
+                var origRevokeObjUrl = URL.revokeObjectURL.bind(URL);
+                URL.createObjectURL = function(obj) {
+                  var resUrl = origCreateObjUrl(obj);
+                  try {
+                    if (obj instanceof Blob && typeof resUrl === 'string' && resUrl.indexOf('blob:') === 0) {
+                      window.__museBlobCache[resUrl] = { blob: obj, createdAt: Date.now() };
+                      var keys = Object.keys(window.__museBlobCache);
+                      if (keys.length > 8) {
+                        keys.sort(function(a, b) {
+                          return (window.__museBlobCache[a].createdAt || 0) - (window.__museBlobCache[b].createdAt || 0);
+                        });
+                        while (keys.length > 8) {
+                          var oldKey = keys.shift();
+                          delete window.__museBlobCache[oldKey];
+                          delete window.__museBlobNames[oldKey];
+                        }
+                      }
+                    }
+                  } catch (e) {}
+                  return resUrl;
+                };
+                URL.revokeObjectURL = function(targetUrl) {
+                  if (window.__museBlobCache && window.__museBlobCache[targetUrl]) {
+                    setTimeout(function() {
+                      try {
+                        delete window.__museBlobCache[targetUrl];
+                        delete window.__museBlobNames[targetUrl];
+                        origRevokeObjUrl(targetUrl);
+                      } catch (e) {}
+                    }, 12000);
+                    return;
+                  }
+                  origRevokeObjUrl(targetUrl);
+                };
+                var origAnchorClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function() {
+                  try {
+                    if (this.href && this.href.indexOf('blob:') === 0) {
+                      if (this.download) window.__museBlobNames[this.href] = String(this.download).trim();
+                      if (window.MuseContainerBridge && window.MuseContainerBridge.onBlobUrl) {
+                        window.MuseContainerBridge.onBlobUrl(this.href, String(this.download || ''));
+                        return;
+                      }
+                    }
+                  } catch (e) {}
+                  return origAnchorClick.apply(this, arguments);
+                };
+                document.addEventListener('click', function(ev) {
+                  try {
+                    var a = ev.target && ev.target.closest ? ev.target.closest('a[href^="blob:"]') : null;
+                    if (a && a.href) {
+                      if (a.download) window.__museBlobNames[a.href] = String(a.download).trim();
+                      if (window.MuseContainerBridge && window.MuseContainerBridge.onBlobUrl) {
+                        ev.preventDefault(); ev.stopPropagation();
+                        window.MuseContainerBridge.onBlobUrl(a.href, String(a.download || ''));
+                      }
+                    }
+                  } catch (e) {}
+                }, true);
+              } catch (e) {}
             })();
         """.trimIndent()
 
@@ -1078,8 +1733,12 @@ class MuseWebViewManager {
                   var origAnchorClick = HTMLAnchorElement.prototype.click;
                   HTMLAnchorElement.prototype.click = function() {
                     try {
-                      if (this.href && this.href.indexOf('blob:') === 0 && this.download) {
-                        window.__museBlobNames[this.href] = String(this.download).trim();
+                      if (this.href && this.href.indexOf('blob:') === 0) {
+                        if (this.download) window.__museBlobNames[this.href] = String(this.download).trim();
+                        if (window.MuseContainerBridge && window.MuseContainerBridge.onBlobUrl) {
+                          window.MuseContainerBridge.onBlobUrl(this.href, String(this.download || ''));
+                          return;
+                        }
                       }
                     } catch (e) {}
                     return origAnchorClick.apply(this, arguments);
@@ -1087,8 +1746,12 @@ class MuseWebViewManager {
                   document.addEventListener('click', function(ev) {
                     try {
                       var a = ev.target && ev.target.closest ? ev.target.closest('a[href^="blob:"]') : null;
-                      if (a && a.href && a.download) {
-                        window.__museBlobNames[a.href] = String(a.download).trim();
+                      if (a && a.href) {
+                        if (a.download) window.__museBlobNames[a.href] = String(a.download).trim();
+                        if (window.MuseContainerBridge && window.MuseContainerBridge.onBlobUrl) {
+                          ev.preventDefault(); ev.stopPropagation();
+                          window.MuseContainerBridge.onBlobUrl(a.href, String(a.download || ''));
+                        }
                       }
                     } catch (e) {}
                   }, true);
@@ -1428,6 +2091,27 @@ class MuseWebViewManager {
                 window.__museLastIdentity = '';
                 window.__museLastApprovals = -1;
                 window.__museLastTasksJson = '';
+                window.__museLastWorking = false;
+                setInterval(function() {
+                  try {
+                    var working = false;
+                    var stopBtn = document.querySelector(
+                      'button[aria-label*="stop" i], button[aria-label*="cancel" i], ' +
+                      '[data-testid*="stop" i], [data-testid*="cancel-generation" i]');
+                    if (stopBtn && stopBtn.offsetParent !== null) working = true;
+                    if (!working) {
+                      var main = document.querySelector('main');
+                      var txt = main ? String(main.innerText || '').slice(-600) : '';
+                      if (/generating|working\.\.\.|thinking\.\.\.|membuat gambar|membuat video/i.test(txt)) working = true;
+                    }
+                    if (working !== window.__museLastWorking) {
+                      window.__museLastWorking = working;
+                      if (window.MuseContainerBridge && window.MuseContainerBridge.onWorkingChanged) {
+                        window.MuseContainerBridge.onWorkingChanged(working);
+                      }
+                    }
+                  } catch (e) {}
+                }, 1200);
 
                 function queryAssistantNodes() {
                   var primary = document.querySelectorAll(

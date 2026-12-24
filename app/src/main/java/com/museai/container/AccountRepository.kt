@@ -74,6 +74,8 @@ class AccountRepository(context: Context) {
                             proxyPort = obj.optInt("proxyPort", 0),
                             proxyUsername = obj.optString("proxyUsername", ""),
                             proxyPassword = obj.optString("proxyPassword", ""),
+                            pixelAvatarIndex = obj.optInt("pixelAvatarIndex", -1),
+                            teamRole = obj.optString("teamRole", ""),
                             scheduledTasks = obj.optJSONArray("scheduledTasks")?.let { arr ->
                                 buildList(arr.length()) {
                                     for (j in 0 until arr.length()) {
@@ -146,6 +148,8 @@ class AccountRepository(context: Context) {
                     put("proxyPort", account.proxyPort)
                     put("proxyUsername", account.proxyUsername)
                     put("proxyPassword", account.proxyPassword)
+                    put("pixelAvatarIndex", account.pixelAvatarIndex)
+                    put("teamRole", account.teamRole)
                     if (account.scheduledTasks.isNotEmpty()) {
                         put("scheduledTasks", JSONArray(account.scheduledTasks))
                     }

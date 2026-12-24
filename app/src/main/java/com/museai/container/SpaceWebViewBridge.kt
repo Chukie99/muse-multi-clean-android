@@ -180,6 +180,47 @@ internal class SpaceWebViewBridge(
         else Result.failure(IllegalStateException("Gagal mengirim ke ${account.label}."))
     }
 
+    /** Grup Tim lokal: kirim prompt ke akun, tunggu balasannya. Tanpa server luar. */
+    suspend fun dispatchTeamTurn(
+        account: MuseAccount,
+        prompt: String,
+        onProgress: (String) -> Unit
+    ): Result<String> {
+        onProgress("Membangunkan ${account.label}...")
+        val webView = withContext(Dispatchers.Main) {
+            prepareAccountWebView(account)
+        } ?: return Result.failure(IllegalStateException("Gagal menyiapkan WebView untuk ${account.label}"))
+        pokeWebView(webView)
+        val readyState = awaitComposerReady(webView, account.label, onProgress)
+        if (readyState == ComposerState.LOGIN_REQUIRED) {
+            return Result.failure(IllegalStateException("${account.label} belum login. Buka akun itu dan login dulu."))
+        }
+        if (readyState != ComposerState.READY) {
+            return Result.failure(IllegalStateException("Halaman chat ${account.label} belum siap. Buka akun sekali lalu ulangi."))
+        }
+        val baselineJson = evalJson(webView, CAPTURE_BASELINE_JS)
+        val baselineUserCount = baselineJson?.optInt("userCount", 0) ?: 0
+        val baselineAssistantCount = baselineJson?.optInt("assistantCount", 0) ?: 0
+        val baselineLastAssistantText = baselineJson?.optString("lastAssistantText", "") ?: ""
+        onProgress("Mengirim tugas ke ${account.label}...")
+        if (!submitPrompt(webView, prompt, emptyList())) {
+            return Result.failure(IllegalStateException("Gagal mengirim tugas ke kotak chat ${account.label}."))
+        }
+        onProgress("${account.label} sedang kerja...")
+        val reply = awaitAssistantReply(
+            webView = webView,
+            baselineUserCount = baselineUserCount,
+            baselineAssistantCount = baselineAssistantCount,
+            baselineLastAssistantText = baselineLastAssistantText,
+            userMessageMarker = prompt.lineSequence().firstOrNull { it.length >= 6 }?.take(72) ?: "",
+            onStillThinking = { sec ->
+                if (sec >= 8) onProgress("${account.label} memproses (${sec}d)...")
+            }
+        )
+        return if (!reply.isNullOrBlank()) Result.success(cleanReplyText(reply))
+        else Result.failure(IllegalStateException("${account.label}: balasan belum terbaca. Cek halaman Muse akun ini."))
+    }
+
     private enum class ComposerState { READY, LOGIN_REQUIRED, TIMEOUT }
 
     private suspend fun awaitComposerReady(
@@ -367,8 +408,7 @@ internal class SpaceWebViewBridge(
     private suspend fun pokeWebView(webView: WebView) {
         withContext(Dispatchers.Main) {
             runCatching {
-                webView.resumeTimers()
-                webView.onResume()
+                if (!MuseWebViewManager.frozen) { webView.resumeTimers(); webView.onResume() }
                 webView.requestLayout()
                 webView.invalidate()
                 webView.evaluateJavascript(KEEPALIVE_FRAME_JS, null)
@@ -380,8 +420,7 @@ internal class SpaceWebViewBridge(
     private suspend fun nudgeBackgroundStream(webView: WebView) {
         withContext(Dispatchers.Main) {
             runCatching {
-                webView.resumeTimers()
-                webView.onResume()
+                if (!MuseWebViewManager.frozen) { webView.resumeTimers(); webView.onResume() }
                 webView.invalidate()
                 webView.evaluateJavascript(KEEPALIVE_FRAME_JS, null)
             }

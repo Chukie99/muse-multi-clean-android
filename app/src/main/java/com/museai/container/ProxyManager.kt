@@ -31,6 +31,10 @@ object ProxyManager {
         private set
 
     @Volatile
+    var activeProxyRule: String = ""
+        private set
+
+    @Volatile
     private var lastAccount: MuseAccount? = null
 
     /** Re-apply the last account's proxy, e.g. once Tor knows its real port. */
@@ -42,9 +46,10 @@ object ProxyManager {
         get() = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
 
     /** Returns a short status message for the user, or null if nothing to say. */
-    fun applyForAccount(context: Context, account: MuseAccount?): String? {
+    fun applyForAccount(context: Context, account: MuseAccount?, wgUp: Boolean = false, onDone: (() -> Unit)? = null): String? {
         lastAccount = account
         if (!isSupported) {
+            onDone?.invoke()
             return if (account?.proxyEnabled == true) {
                 "WebView di HP ini tidak mendukung proxy override"
             } else {
@@ -57,10 +62,15 @@ object ProxyManager {
             account.proxyHost.isNotBlank() &&
             account.proxyPort in 1..65535)
         if (!enabled || account == null) {
+            // WireGuard whole-device nyala: proxy WebView WAJIB dibersihkan
+            // (direct lewat VPN), jangan tinggalkan proxy manual lama/mati
+            // yang bikin halaman macet 0% fail-closed. Callback ditunggu
+            // pemanggil sebelum load, clear ini async.
             activeProxyHost = ""
             activeProxyUsername = ""
             activeProxyPassword = ""
-            ProxyController.getInstance().clearProxyOverride(executor) {}
+            activeProxyRule = if (wgUp) "langsung lewat VPN WireGuard" else "langsung (tanpa proxy)"
+            ProxyController.getInstance().clearProxyOverride(executor) { onDone?.invoke() }
             return null
         }
         val scheme = account.proxyScheme.lowercase().ifBlank { "http" }
@@ -68,10 +78,11 @@ object ProxyManager {
         val config = ProxyConfig.Builder()
             .addProxyRule(rule)
             .build()
+        activeProxyRule = rule
         activeProxyHost = account.proxyHost.trim()
         activeProxyUsername = account.proxyUsername
         activeProxyPassword = account.proxyPassword
-        ProxyController.getInstance().setProxyOverride(config, executor) {}
+        ProxyController.getInstance().setProxyOverride(config, executor) { onDone?.invoke() }
         return "Proxy aktif: $rule"
     }
 

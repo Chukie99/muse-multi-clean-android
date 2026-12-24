@@ -1,0 +1,8 @@
+SKILL: KONTEN FACEBOOK
+Tujuan: bikin postingan Facebook yang enak dibaca dan ngundang komentar.
+1. Mulai dari masalah atau kejadian yang dekat dengan pembaca, jangan langsung jualan.
+2. Satu postingan satu ide. Kalimat pendek, paragraf pendek.
+3. Kasih bukti atau contoh nyata, jangan klaim kosong.
+4. Akhiri dengan pertanyaan gampang yang bisa dijawab satu kalimat.
+5. Jangan pakai judul clickbait yang isinya tidak sesuai.
+Format keluaran: hook 1 baris, isi 5-8 baris, pertanyaan penutup, 3 hashtag relevan.
